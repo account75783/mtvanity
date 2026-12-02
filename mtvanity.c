@@ -1,4 +1,56 @@
 /*
+ * SETTINGS.  Everything that can be set is set when the program is built,
+ * with -DNAME or -DNAME=VALUE on the compiler's command line.  The program
+ * reads no setting from the environment.  BUILD-OPTIONS.md lists them all.
+ *
+ * ALLOW_INVALID_KEYGEN   N (the default) refuses the node IDs the firmware
+ *                        reserves: !00000000 to !00000009 and !ffffffff.
+ *                        Y makes keys for them as well.  Firmware up to 2.8.2
+ *                        uses 4 to 9 like any other ID, but its main branch
+ *                        replaces a key for any of 0 to 9 with a random new
+ *                        one at boot, and 0 to 3 and !ffffffff mean something
+ *                        special on every version.
+ * MTV_CUDA               builds the NVIDIA GPU backend, mtvanity_cuda.h.
+ *                        That file has settings of its own (CUDA_EXACT,
+ *                        CUDA_CAP, CUDA_BPS and more), set the same way.
+ * MTV_CUDA_TIMING        with MTV_CUDA: a line on stderr that says how long
+ *                        each part of the GPU's start-up took.
+ * MTV_CUDA_FAULTS        with MTV_CUDA: switches that break the GPU kernel
+ *                        on purpose, for testing the tests.
+ * MTV_PORTABLE_ONLY      leaves out the x86 kernels, for comparison.
+ * MTV_TEST_SEARCH_S      seconds a search of the self-test may take before
+ *                        it counts as failed (default 60).  More is needed
+ *                        only where the program runs very slowly, as under
+ *                        an emulator.
+ */
+#ifndef ALLOW_INVALID_KEYGEN
+#define ALLOW_INVALID_KEYGEN N
+#endif
+#ifndef MTV_TEST_SEARCH_S
+#define MTV_TEST_SEARCH_S 60
+#endif
+#if MTV_TEST_SEARCH_S < 1 || MTV_TEST_SEARCH_S > 86400
+#  error "MTV_TEST_SEARCH_S must be a whole number of seconds from 1 to 86400"
+#endif
+
+/* How the switch is read: Y or N (either case) becomes 1 or 2; anything else stops the build. */
+#define MTV_YN_Y 1
+#define MTV_YN_y 1
+#define MTV_YN_N 2
+#define MTV_YN_n 2
+#define MTV_YN_(v) MTV_YN_##v
+#define MTV_YN(v)  MTV_YN_(v)
+#if MTV_YN(ALLOW_INVALID_KEYGEN) == 1
+#  define MTV_ALLOW_RESERVED 1
+#  define MTV_BUILD_NOTE     ", ALLOW_INVALID_KEYGEN=Y"
+#elif MTV_YN(ALLOW_INVALID_KEYGEN) == 2
+#  define MTV_ALLOW_RESERVED 0
+#  define MTV_BUILD_NOTE     ""
+#else
+#  error "ALLOW_INVALID_KEYGEN must be Y or N"
+#endif
+
+/*
  * mtvanity - vanity node IDs and public keys for Meshtastic firmware 2.8+
  *
  * Authored by Claude, assisted by a human.
@@ -22,6 +74,7 @@
  *   Add -s -static for a release binary that needs no shared libraries.
  *   NVIDIA GPU (optional): add -DMTV_CUDA, and -ldl on Linux, with
  *   mtvanity_cuda.h next to this file.  Not together with -static on Linux.
+ *   SETTINGS above and BUILD-OPTIONS.md have the other -D options.
  *   A 64-bit target is required (the field arithmetic uses 128-bit
  *   integers).  On Windows at most 64 logical CPUs are used.
  *
@@ -60,8 +113,8 @@
  *      52-bit numbers, so a field element needs five limbs where AVX2 needs
  *      ten, and a product a quarter of the limb multiplications.
  *   8. Per-core choice.  Each thread times the kernels on the core it is
- *      bound to and keeps the fastest, which matters on CPUs that mix
- *      performance and efficiency cores.
+ *      bound to and keeps the one with the fastest window, which matters
+ *      on CPUs that mix performance and efficiency cores.
  *   9. One comparison per key.  Whatever is asked for is boiled down to
  *      the bits every match must share; a key is examined closely only if
  *      those bits fit.  Any number of targets of the same shape cost one
@@ -165,8 +218,8 @@
 #  define MTV_ARM_CRC 1
 #endif
 
-#define MTV_VERSION     "V1.2"
-#define MTV_REVISION    6           /* of the source, so that a stale build can be told apart */
+#define MTV_VERSION     "V1.3"
+#define MTV_REVISION    8           /* of the source, so that a stale build can be told apart */
 #define MTV_ATTRIBUTION "Authored by Claude, assisted by a human."
 
 /* A window is the 2W+1 keys centred on one point; W is also the table size. */
@@ -1505,12 +1558,20 @@ typedef struct {
 static target_t g_target[MAX_TARGETS];
 static int      g_targets;
 
-/* The firmware reserves node numbers below 4 and the broadcast address. */
-static const uint32_t RESERVED_IDS[] = {0, 1, 2, 3, 0xffffffffu};
+/*
+ * Node numbers the firmware keeps for itself: 0 means "no sender", 1 is a
+ * broadcast that stays off LoRa, !ffffffff is the broadcast address.  Released
+ * 2.8 firmware stops at 3, but its main branch reserves 0 to 9 and replaces a
+ * key that maps to any of them with a random new one at boot: a key for 4 to 9
+ * would be lost at the next update.  A build with ALLOW_INVALID_KEYGEN=Y
+ * refuses none of them.  The list and node_id_reserved() must agree; a
+ * self-test checks that they do.
+ */
+static const uint32_t RESERVED_IDS[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0xffffffffu};
 
 static inline int node_id_reserved(uint32_t id)
 {
-    return id < 4u || id == 0xffffffffu;
+    return !MTV_ALLOW_RESERVED && (id < 10u || id == 0xffffffffu);
 }
 
 /*
@@ -1864,10 +1925,11 @@ static const char *target_finish(target_t *t)
     for (unsigned pos = 0; pos < 8; pos++)
         ids *= size[pos];
     for (size_t r = 0; r < ARRAY_LEN(RESERVED_IDS); r++)
-        ids -= pattern_matches_id(&t->id, RESERVED_IDS[r]);
+        ids -= node_id_reserved(RESERVED_IDS[r]) && pattern_matches_id(&t->id, RESERVED_IDS[r]);
     if (ids <= 0.0)
         return parse_error("that node ID is reserved by the firmware "
-                           "(!00000000 to !00000003 and !ffffffff)");
+                           "(!00000000 to !00000009 and !ffffffff; "
+                           "ALLOW_INVALID_KEYGEN=Y at the top of mtvanity.c allows them)");
     t->chance = ids / 4294967296.0;
     for (unsigned i = 0; i < t->key.count; i++) {
         const uint64_t possible = form_possible(t->key.form, t->key.rule[i].pos);
@@ -2018,6 +2080,20 @@ static double targets_expected_keys(void)
     return total;
 }
 
+/*
+ * The average number of keys until the next key is found, whichever target
+ * it is for.  Reads `found`, like targets_expected_keys.
+ */
+static double targets_next_keys(void)
+{
+    double rate = 0.0;
+
+    for (int k = 0; k < g_targets; k++)
+        if (g_target[k].found < g_target[k].wanted)
+            rate += g_target[k].chance;
+    return rate > 0.0 ? 1.0 / rate : 0.0;
+}
+
 /* ---- the filter the kernels apply to every key ---- */
 
 /*
@@ -2071,6 +2147,15 @@ static const filter_t FILTER_NONE = {
 
 static _Atomic(const filter_t *) g_filter = &FILTER_NONE;
 
+/*
+ * The largest share of all keys that the public-key filters of the targets
+ * with both patterns may let through together; above it each of them gets
+ * the tighter of its two filters.  2 is no limit, the rule of the CPU
+ * kernels.  A GPU search sets its own (mtvanity_cuda.h, CUDA_KEY_BITS): a
+ * key that passes the filter costs a GPU far more than it costs a CPU.
+ */
+static double g_filter_key_pass = 2.0;
+
 static struct {
     filter_t *version[MAX_TARGETS + 1];     /* every filter published during this run */
     int       versions;
@@ -2117,6 +2202,7 @@ static void filter_build(filter_t *f)
         unsigned group;
     } c[MAX_TARGETS];
     unsigned next[MAX_TARGETS];
+    double loose = 0.0;                 /* what the key filters of targets with both patterns let through */
     int need_id = 0;
 
     memset(f, 0, sizeof *f);
@@ -2127,7 +2213,8 @@ static void filter_build(filter_t *f)
      * the node ID is worth its CRC only for a target that has no public-key
      * pattern, or one too loose to stop most keys.  Once some target needs
      * the ID anyway, every target uses whichever of its two filters is the
-     * tighter.
+     * tighter.  So it does when the key filters of such targets would let
+     * through too many keys for a GPU (g_filter_key_pass).
      */
     for (int k = 0; k < g_targets; k++) {
         const target_t *t = &g_target[k];
@@ -2142,8 +2229,10 @@ static void filter_build(filter_t *f)
         c[k].id_bits = __builtin_popcount(t->id_mask);
         c[k].use_id = t->id.count != 0 && (t->key.count == 0 || c[k].key_bits < 6);
         need_id |= c[k].use_id;
+        if (t->id.count != 0 && !c[k].use_id)
+            loose += ldexp(1.0, -c[k].key_bits);
     }
-    for (int k = 0; k < g_targets && need_id; k++) {
+    for (int k = 0; k < g_targets && (need_id || loose > g_filter_key_pass); k++) {
         const target_t *t = &g_target[k];
         if (c[k].active && t->id.count != 0 && t->key.count != 0)
             c[k].use_id = c[k].id_bits > c[k].key_bits;
@@ -4100,6 +4189,8 @@ static const backend_t BACKEND_AVX512 = {
 
 #ifdef MTV_CUDA
 #  include "mtvanity_cuda.h"         /* the optional GPU backend */
+#else
+#  define CUDA_BUILD_NOTE ""         /* what a GPU build adds to the line that names the build */
 #endif
 
 static const backend_t *const BACKENDS[] = {
@@ -4142,15 +4233,23 @@ static worker_t g_workers[MAX_THREADS];
 
 #define CALIBRATION_SECONDS 0.03
 #define LONG_SEARCH_SECONDS 86400.0         /* worth a warning */
+#define LONG_NOTE_SECONDS   3.0             /* ... once the speed has been steady for this long */
+#define SPEED_REPORTS       10              /* the speed shown is that of the last so many reports */
 #define SLOW_TERMINAL_SECONDS 0.1           /* for one status line: worth a remark */
 
-/* Search with one kernel until `seconds` have passed (0: until told to stop). */
+/*
+ * Search with one kernel until `seconds` have passed (0: until told to stop).
+ * With a time, the kernel is being timed, and what comes back is its speed
+ * in its fastest window: the windows in which the thread had to give up its
+ * CPU, to the starting GPU driver or to anything else, then do not count
+ * against the kernel.
+ */
 static double worker_search(worker_t *wk, const backend_t *be, double seconds)
 {
     void *state = xalloc_aligned(be->state_size);
     const unsigned long long per_window = (unsigned long long)be->lanes * WINDOW;
     unsigned long long done = 0;
-    double start, elapsed = 0.0;
+    double start, elapsed = 0.0, best = 0.0;
 
     memset(state, 0, be->state_size);
     be->seed(state);
@@ -4167,7 +4266,17 @@ static double worker_search(worker_t *wk, const backend_t *be, double seconds)
             wk->timed != atomic_load_explicit(&g_cuda.retime, memory_order_relaxed))
             break;                              /* worker_main times the kernels again */
 #endif
-        be->window(state, NULL);
+        if (seconds > 0.0) {
+            const double before = now_seconds();
+            double took;
+
+            be->window(state, NULL);
+            took = now_seconds() - before;
+            if (took > 0.0 && (best == 0.0 || took < best))
+                best = took;
+        } else {
+            be->window(state, NULL);
+        }
 #ifdef MTV_CUDA
         if (be == &BACKEND_CUDA) {              /* a launch, not a window: it says how many keys */
             const unsigned long long did = ((const cuda_walk_t *)state)->last_keys;
@@ -4190,6 +4299,8 @@ static double worker_search(worker_t *wk, const backend_t *be, double seconds)
 #endif
     secure_zero(state, be->state_size);
     xfree_aligned(state);
+    if (seconds > 0.0 && best > 0.0)
+        return (double)per_window / best;
     return elapsed > 0.0 ? (double)done / elapsed : 0.0;
 }
 
@@ -4197,8 +4308,8 @@ static double worker_search(worker_t *wk, const backend_t *be, double seconds)
  * Which kernel is fastest depends on the core: the performance and
  * efficiency cores of one hybrid CPU can disagree.  Unless a kernel was
  * forced, every thread therefore times each kernel on its own core for a
- * moment and keeps the winner.  The timed windows are ordinary search
- * windows, so no work is wasted.
+ * moment and keeps the winner, judged by its fastest window.  The timed
+ * windows are ordinary search windows, so no work is wasted.
  */
 static void worker_main(void *arg)
 {
@@ -4318,9 +4429,57 @@ static run_result engine_run(const backend_t *be, int nthreads, int pin, double 
     double mark_time = 0.0, last_time = 0.0;
     /* on a terminal one line is redrawn in place; a file or a pipe gets a line now and then */
     const int live = show_progress && os_stderr_columns() > 0;
-    double expected = 0.0, start, last_report, log_at = PROGRESS_LOG_SECONDS;
+    double expected = 0.0, next_key = 0.0, start, last_report, log_at = PROGRESS_LOG_SECONDS;
     uint64_t estimated_at = UINT64_MAX;     /* g_run.hits when `expected` was worked out */
     int warned = 0;
+    /*
+     * The speed shown is that of the last few seconds, not of the whole run:
+     * a search that starts on the CPU and moves to a GPU would otherwise show
+     * for minutes a speed that neither of them has.  past[] is the time and
+     * the key count at the last reports, the oldest first.  `changed` starts
+     * it afresh when what is searching changes; while `undecided`, it is
+     * about to.
+     */
+    struct {
+        double time;
+        unsigned long long keys;
+    } past[SPEED_REPORTS];
+    int npast = 1, changed = 0, undecided = 0;
+    double settled;                         /* when what is searching last changed */
+
+#ifdef MTV_CUDA
+    /*
+     * Worker 0 feeds the GPU.  Under auto the CPU threads start at once and
+     * the GPU is brought up beside them if the search is long enough to be
+     * worth it; when it has taken its first launch they stop, unless the user
+     * asked for CPU threads beside it (--threads).
+     */
+    const int gpu = be == &BACKEND_CUDA || (be == NULL && g_cuda.auto_on);
+    const int cpu_threads = nthreads;       /* what the CPU gets if the GPU fails */
+    int handed = 0, lost = 0, more = 0, spare = 0, go = 1;
+    double go_time = 0.0, go_wait = 0.04;   /* the CPU threads' speed, for the decision to start  */
+    unsigned long long go_keys = 0;         /* the driver, is measured from go_time for go_wait s */
+    if (gpu)
+        nthreads = be != NULL ? 1 : nthreads < MAX_THREADS ? nthreads + 1 : MAX_THREADS;
+    g_cuda.async = gpu && be == NULL;
+    if (g_cuda.async) {
+        spare = cuda_plan(cpu_threads, &go);    /* these wait, and the first CPUs stay free for the driver */
+        nthreads -= spare;
+    }
+    g_cuda.say = show_progress;
+    g_cuda.rate = 0.0;
+    atomic_store(&g_cuda.ran, 0);
+    atomic_store(&g_cuda.park, 0);
+    atomic_store(&g_cuda.go, go);
+    atomic_store(&g_cuda.entered, 0);
+    atomic_store(&g_cuda.up, 0);
+    atomic_store(&g_cuda.lost, 0);
+    atomic_store(&g_cuda.none, 0);
+    atomic_store(&g_cuda.retime, 0);
+    atomic_store(&g_cuda.dropped, 0);
+    atomic_store(&g_cuda.over_warned, 0);
+    g_filter_key_pass = gpu ? CUDA_KEY_PASS : 2.0;      /* see filter_build */
+#endif
 
     atomic_store(&g_run.stop, 0);
     g_run.hits = 0;
@@ -4330,31 +4489,6 @@ static run_result engine_run(const backend_t *be, int nthreads, int pin, double 
     if (g_targets > 0)
         filter_publish();
 
-#ifdef MTV_CUDA
-    /*
-     * Worker 0 feeds the GPU.  Under auto the CPU threads start with it and
-     * search while it comes up; when it has taken its first launch they stop,
-     * unless the user asked for CPU threads beside it (--threads).
-     */
-    const int gpu = be == &BACKEND_CUDA || (be == NULL && g_cuda.auto_on);
-    const int cpu_threads = nthreads;       /* what the CPU gets if the GPU fails */
-    int handed = 0, lost = 0, more = 0, spare = 0;
-    if (gpu)
-        nthreads = be != NULL ? 1 : nthreads < MAX_THREADS ? nthreads + 1 : MAX_THREADS;
-    g_cuda.async = gpu && be == NULL;
-    if (g_cuda.async) {
-        spare = cuda_spare(cpu_threads);    /* these wait, and the first CPUs stay free for the driver */
-        nthreads -= spare;
-    }
-    g_cuda.say = show_progress;
-    g_cuda.rate = 0.0;
-    atomic_store(&g_cuda.ran, 0);
-    atomic_store(&g_cuda.park, 0);
-    atomic_store(&g_cuda.up, 0);
-    atomic_store(&g_cuda.lost, 0);
-    atomic_store(&g_cuda.none, 0);
-    atomic_store(&g_cuda.retime, 0);
-#endif
     for (int i = 0; i < nthreads; i++) {
         worker_t *wk = &g_workers[i];
         atomic_store(&wk->keys, 0);
@@ -4377,7 +4511,9 @@ static run_result engine_run(const backend_t *be, int nthreads, int pin, double 
     if (res.threads == 0)
         die("could not start any worker thread");
 
-    start = last_report = now_seconds();
+    start = last_report = settled = now_seconds();
+    past[0].time = start;
+    past[0].keys = 0;
     for (;;) {
         double now;
 
@@ -4404,6 +4540,35 @@ static run_result engine_run(const backend_t *be, int nthreads, int pin, double 
         if (atomic_load(&g_run.stop))
             break;
 #ifdef MTV_CUDA
+        if (g_cuda.async && !go && res.seconds >= 0.1) {
+            /*
+             * Is the search long enough to be worth starting the driver?  By
+             * now the CPU threads have chosen their kernels; their speed over
+             * the next moments says how long the search should still take.
+             * It is looked at again four times a second: a first figure can
+             * be off, and keys that are found shorten the rest.
+             */
+            if (go_time == 0.0) {
+                go_time = now;
+                go_keys = res.keys;
+            } else if (now - go_time >= go_wait && res.keys > go_keys) {
+                const double cpu_rate = (double)(res.keys - go_keys) / (now - go_time);
+                double work;
+
+                output_lock();
+                work = targets_expected_keys();
+                output_unlock();
+                if (key_limit != 0 && work > (double)key_limit - (double)res.keys)
+                    work = (double)key_limit - (double)res.keys;
+                if (work >= CUDA_START_S * cpu_rate) {
+                    go = 1;
+                    atomic_store(&g_cuda.go, 1);
+                }
+                go_time = now;
+                go_keys = res.keys;
+                go_wait = 0.25;
+            }
+        }
         if (g_cuda.async && !handed && atomic_load(&g_cuda.ran)) {
             /*
              * The GPU is searching: hand over to it, unless the CPU threads are
@@ -4411,15 +4576,20 @@ static run_result engine_run(const backend_t *be, int nthreads, int pin, double 
              * are, as a small GPU beside a big CPU may not be.
              */
             unsigned long long cpu_keys = 0;
-            double left = 1e30, cpu_rate = 0.0;
+            double left = 1e30, cpu_rate = 0.0, kept = 1.0;
             int behind;
 
             handed = 1;
+            changed = 1;
             for (int i = 1; i < res.threads; i++)
                 cpu_keys += atomic_load_explicit(&g_workers[i].keys, memory_order_relaxed);
             if (res.seconds > 0.0)
                 cpu_rate = (double)cpu_keys / res.seconds;
-            behind = g_cuda.rate < CUDA_PARK_MIN * cpu_rate;
+            if (g_targets > 0) {                /* a kernel without the exact stage may see only part */
+                const double window = (double)g_cuda.lanes * CUDA_GW, launch = g_cuda.rate * CUDA_LAUNCH_S;
+                kept = cuda_kept(filter_current(), launch > window ? launch : window);
+            }
+            behind = g_cuda.rate * kept < CUDA_PARK_MIN * cpu_rate;
             output_lock();
             if (g_targets > 0 && cpu_keys > 0)
                 left = targets_expected_keys() * res.seconds / (double)cpu_keys;
@@ -4429,7 +4599,12 @@ static run_result engine_run(const backend_t *be, int nthreads, int pin, double 
                 more = 1;                       /* the CPU threads search on beside it */
             if (show_progress) {
                 progress_clear();
-                if (g_cuda.cpu_join == 0 && left >= 1.0 && behind) {
+                if (g_cuda.cpu_join == 0 && left >= 1.0 && behind && kept < 1.0) {
+                    err_printf("GPU ready after %.2f s (%s, %u walks); for these targets its filter lets "
+                               "through more keys than a launch can report, and only about %.2g%% of them get "
+                               "checked there, so the CPU threads keep searching beside it\n",
+                               res.seconds, g_cuda.name, g_cuda.lanes, 100.0 * kept);
+                } else if (g_cuda.cpu_join == 0 && left >= 1.0 && behind) {
                     char gpu_speed[48], cpu_speed[48];
                     format_rate(gpu_speed, sizeof gpu_speed, g_cuda.rate);
                     format_rate(cpu_speed, sizeof cpu_speed, cpu_rate);
@@ -4441,11 +4616,12 @@ static run_result engine_run(const backend_t *be, int nthreads, int pin, double 
                                g_cuda.lanes, atomic_load(&g_cuda.park) ? "; the CPU threads stop" : "");
                 }
             }
-            if (getenv("MTV_CUDA_TIMING") != NULL)
-                err_printf("GPU start-up: driver %.3f, context %.3f, kernel %.3f, buffers %.3f, tables %.3f, "
-                           "seeding %.3f, check %.3f s; first launch done %.3f s into the search\n",
-                           g_cuda.ph[0], g_cuda.ph[1], g_cuda.ph[2], g_cuda.ph[3], g_cuda.ph[4],
-                           g_cuda.ph[5], g_cuda.ph[6], res.seconds);
+#  ifdef MTV_CUDA_TIMING
+            err_printf("GPU start-up: driver %.3f, context %.3f, kernel %.3f, buffers %.3f, tables %.3f, "
+                       "seeding %.3f, check %.3f s; first launch done %.3f s into the search\n",
+                       g_cuda.ph[0], g_cuda.ph[1], g_cuda.ph[2], g_cuda.ph[3], g_cuda.ph[4],
+                       g_cuda.ph[5], g_cuda.ph[6], res.seconds);
+#  endif
             output_unlock();
         }
         if (g_cuda.async && !handed && atomic_load(&g_cuda.none)) {
@@ -4459,6 +4635,7 @@ static run_result engine_run(const backend_t *be, int nthreads, int pin, double 
              * A benchmark line is left as it is: it measures the GPU.
              */
             lost = 1;
+            changed = 1;
             atomic_store(&g_cuda.park, 0);
             output_lock();
             progress_clear();
@@ -4476,6 +4653,7 @@ static run_result engine_run(const backend_t *be, int nthreads, int pin, double 
              * yet start now.
              */
             more = 0;
+            changed = 1;
             atomic_fetch_add(&g_cuda.retime, 1);
             for (int i = res.threads; i <= cpu_threads && i < MAX_THREADS; i++) {
                 worker_t *wk = &g_workers[i];
@@ -4491,20 +4669,34 @@ static run_result engine_run(const backend_t *be, int nthreads, int pin, double 
                 res.threads++;
             }
         }
+        undecided = g_cuda.async && go && !handed;  /* a GPU is on its way */
 #endif
 
-        if (show_progress && now - last_report >= 1.0 && res.keys > 0) {
-            const double rate = (double)res.keys / res.seconds;
+        if (changed) {                              /* the speed so far says little about the speed from now on */
+            changed = 0;
+            npast = 1;
+            past[0].time = settled = last_report = now;
+            past[0].keys = res.keys;
+        }
+        if (show_progress && now - last_report >= 1.0 && res.keys > past[0].keys) {
+            const double rate = (double)(res.keys - past[0].keys) / (now - past[0].time);
             status_t line = {"", live ? progress_limit() : PROGRESS_COLUMNS, 0};
             double waited = now_seconds() - now;    /* for the terminal to say how wide it is */
             char count[40], mean[40], p95[40], speed[48];
 
+            if (npast == SPEED_REPORTS) {
+                memmove(past, past + 1, (SPEED_REPORTS - 1) * sizeof past[0]);
+                npast--;
+            }
+            past[npast].time = now;
+            past[npast++].keys = res.keys;
             format_count(count, sizeof count, (double)res.keys);
             format_rate(speed, sizeof speed, rate);
             output_lock();
             if (g_run.hits != estimated_at) {       /* a key was found: the outlook changed */
                 estimated_at = g_run.hits;
                 expected = targets_expected_keys();
+                next_key = targets_next_keys();
             }
             format_duration(mean, sizeof mean, expected / rate);
             if (g_run.hits_wanted != 1)
@@ -4513,7 +4705,18 @@ static run_result engine_run(const backend_t *be, int nthreads, int pin, double 
             status_add(&line, "%s%s keys", line.text[0] != '\0' ? ", " : "", count);
             status_add(&line, ", %s", speed);
             if (g_run.hits_wanted != 1) {
-                status_add(&line, ", about %s more on average", mean);
+                /*
+                 * The wait for the next key, whichever target it is for.  The
+                 * wait for all of them follows the hardest target alone, and
+                 * with one very hard target among many it said nothing about
+                 * the others.
+                 */
+                char soon[40];
+
+                format_duration(soon, sizeof soon, next_key / rate);
+                status_add(&line, ", next key in about %s", soon);
+                if (expected > 1.01 * next_key)
+                    status_add(&line, ", all in about %s", mean);
             } else if (expected / rate > LONG_SEARCH_SECONDS) {
                 status_add(&line, ", average wait %s", mean);
             } else {
@@ -4523,7 +4726,9 @@ static run_result engine_run(const backend_t *be, int nthreads, int pin, double 
                 status_add(&line, ", avg %s", mean);
                 status_add(&line, ", 95%% by %s", p95);
             }
-            if (!warned && expected / rate > LONG_SEARCH_SECONDS) {
+            /* said once, and only at a speed that will last: not while a GPU is still on its way */
+            if (!warned && !undecided && now - settled >= LONG_NOTE_SECONDS &&
+                expected / rate > LONG_SEARCH_SECONDS) {
                 char longest[40], whose[32] = "the search";
                 double most = 0.0;
                 int hard = 0;                       /* the target that needs the most work */
@@ -4564,7 +4769,7 @@ static run_result engine_run(const backend_t *be, int nthreads, int pin, double 
 
     for (int i = 0; i < res.threads; i++) {
 #ifdef MTV_CUDA
-        if (i == 0 && g_cuda.async && !atomic_load(&g_cuda.up)) {
+        if (i == 0 && g_cuda.async && atomic_load(&g_cuda.entered) && !atomic_load(&g_cuda.up)) {
             g_cuda.orphan = 1;                  /* still starting the driver: the search does not wait for it */
             continue;
         }
@@ -4585,6 +4790,7 @@ static run_result engine_run(const backend_t *be, int nthreads, int pin, double 
     if (gpu && !atomic_load(&g_cuda.ran) && !g_cuda.orphan)
         g_workers[0].chosen = NULL;             /* the search ended before the GPU was ready */
     g_cuda.async = 0;
+    g_filter_key_pass = 2.0;
 #endif
     for (size_t b = 0; b < ARRAY_LEN(BACKENDS); b++) {
         int n = 0;
@@ -4910,7 +5116,8 @@ static int t_expect(const uint8_t pk[32], uint32_t id, const char *id_glob, cons
     hex_encode(hex, pk, 32);
     return (id_glob == NULL || t_glob(id_glob, id_str, 1, 0)) &&
            (key_glob == NULL || t_glob(key_glob, b64, 0, fold)) &&
-           (hex_glob == NULL || t_glob(hex_glob, hex, 1, 0)) && !(id < 4u || id == 0xffffffffu);
+           (hex_glob == NULL || t_glob(hex_glob, hex, 1, 0)) &&
+           !(!MTV_ALLOW_RESERVED && (id < 10u || id == 0xffffffffu));
 }
 
 /* A random public-key encoding (bit 255 clear) and a random node ID. */
@@ -4974,17 +5181,21 @@ static void test_targets(int full)
     static const char *const good[] = {
         "a", "dead", "!c0de", "DC80*a", "dead,beef,cafe", "!dead,!beef", "deadbeef", "....beef",
         "0000000.", "dead,dead", "dead,abc", "id:dead", "ID:*beef", "id:de*ef", "id:d..d.00d",
-        "id:?d?d?d?d?d?d?d?d", "0000000?d", "fffffff?l", "?a?hbe?H?a", "key:Mesh", "KEY:Mesh",
+        "id:?d?d?d?d?d?d?d?d", "0000000a", "fffffff?l", "?a?hbe?H?a", "key:Mesh", "KEY:Mesh",
         "key:*Radio=", "key:*8", "key:Me*gQ=", "key:?u?l?d?s", "key:a+b", "key:Me.",
         "keyhex:c0ffee", "keyhex:*7f", "keyhex:?h?d", "id:dead+key:Me", "key:Me+id:dead",
         "dead+keyhex:00", "id:c0+key:a+b",
     };
     static const char *const bad[] = {
-        "", "!", "g", "dead,", ",dead", "123456789", "****", "*", "....", "id:", "key:", "00000000",
-        "00000003", "ffffffff", "dead beef", "id:?s", "id:de*ad*", "key:Me=", "key:a=b", "key:*a*b",
+        "", "!", "g", "dead,", ",dead", "123456789", "****", "*", "....", "id:", "key:",
+        "dead beef", "id:?s", "id:de*ad*", "key:Me=", "key:a=b", "key:*a*b",
         "key:Mesh!", "key:*Node", "key:*e=", "key:*IA", "keyhex:zz", "keyhex:*8f", "keyhex:?s",
         "id:dead+id:beef", "key:a+keyhex:b", "Mesh", "dead????", "d??d", "dea?", "deadxxxx",
         "key:Me?", "key:?x", "key:??",
+    };
+    /* nothing but reserved node IDs: refused, unless the build allows them */
+    static const char *const reserved[] = {
+        "00000000", "00000003", "00000004", "00000009", "0000000?d", "ffffffff", "id:00000001",
     };
     static const struct {
         const char *spec, *text;
@@ -5016,13 +5227,14 @@ static void test_targets(int full)
     } odds[] = {
         {"dead", 65536.0},
         {"deadbeef", 4294967296.0},
-        {"0000000.", 4294967296.0 / 12.0},
-        {"id:?d?d?d?d?d?d?d?d", 4294967296.0 / (1e8 - 4.0)},
-        {"key:M", 64.0 / (1.0 - 5.0 / 4294967296.0)},
-        {"key:*8", 16.0 / (1.0 - 5.0 / 4294967296.0)},
-        {"key:*Q0", 512.0 / (1.0 - 5.0 / 4294967296.0)},
-        {"keyhex:*7f", 128.0 / (1.0 - 5.0 / 4294967296.0)},
-        {"key:?d?d", 4096.0 / 100.0 / (1.0 - 5.0 / 4294967296.0)},
+        /* the reserved node IDs are left out: 11 of them, 10 decimal, 10 below !0000000a */
+        {"0000000.", 4294967296.0 / (MTV_ALLOW_RESERVED ? 16.0 : 6.0)},
+        {"id:?d?d?d?d?d?d?d?d", 4294967296.0 / (1e8 - (MTV_ALLOW_RESERVED ? 0.0 : 10.0))},
+        {"key:M", 64.0 / (1.0 - (MTV_ALLOW_RESERVED ? 0.0 : 11.0) / 4294967296.0)},
+        {"key:*8", 16.0 / (1.0 - (MTV_ALLOW_RESERVED ? 0.0 : 11.0) / 4294967296.0)},
+        {"key:*Q0", 512.0 / (1.0 - (MTV_ALLOW_RESERVED ? 0.0 : 11.0) / 4294967296.0)},
+        {"keyhex:*7f", 128.0 / (1.0 - (MTV_ALLOW_RESERVED ? 0.0 : 11.0) / 4294967296.0)},
+        {"key:?d?d", 4096.0 / 100.0 / (1.0 - (MTV_ALLOW_RESERVED ? 0.0 : 11.0) / 4294967296.0)},
         {"id:dead+key:M", 65536.0 * 64.0},
     };
     /* a specification and what it means for each of the key's strings (NULL: anything) */
@@ -5071,6 +5283,8 @@ static void test_targets(int full)
         wrong += !t_targets(good[i], 0);
     for (size_t i = 0; i < ARRAY_LEN(bad); i++)
         wrong += t_targets(bad[i], 0);
+    for (size_t i = 0; i < ARRAY_LEN(reserved); i++)
+        wrong += t_targets(reserved[i], 0) != MTV_ALLOW_RESERVED;
     wrong += !t_targets("dead,beef,cafe", 0) || g_targets != 3;
     wrong += !t_targets("dead,dead", 0) || g_targets != 2;
     wrong += !t_targets("'id:*beef,key:Me'", 0) || g_targets != 2 ||
@@ -5100,6 +5314,21 @@ static void test_targets(int full)
         wrong += !t_targets(odds[i].spec, 0) ||
                  fabs(1.0 / g_target[0].chance / odds[i].one_in - 1.0) > 1e-9;
     t_check(wrong == 0, "targets: canonical spelling and the odds of a match");
+
+    /* the firmware's list, the fast check and the tests' own reading must agree */
+    wrong = 0;
+    for (uint32_t id = 0; id < 40; id++) {
+        const uint32_t probe = id < 20 ? id : 0xffffffffu - (id - 20);
+        const int firmware = probe < 10u || probe == 0xffffffffu;
+        const int want = !MTV_ALLOW_RESERVED && firmware;
+        int listed = 0;
+        for (size_t r = 0; r < ARRAY_LEN(RESERVED_IDS); r++)
+            listed |= RESERVED_IDS[r] == probe;
+        wrong += listed != firmware || node_id_reserved(probe) != want;
+    }
+    t_check(wrong == 0, "targets: %s", MTV_ALLOW_RESERVED
+                                           ? "no node ID is refused (ALLOW_INVALID_KEYGEN=Y)"
+                                           : "node IDs 0 to 9 and !ffffffff are refused");
 
     /* how positions of the three strings map to bits of the key and the node ID */
     memset(seen, 0, sizeof seen);
@@ -5414,7 +5643,7 @@ static void test_planted(const backend_t *be, void *state, int full)
             x25519_ref(pk, sk[k], BASE_U);
             hex_encode(hex, pk, 4);
             snprintf(spec, sizeof spec, "id:%08" PRIx32 "+keyhex:%s", crc32_ref(pk, 32), hex);
-            refused |= targets_add(spec, 0) != NULL;    /* a reserved node ID: five in 2^32 */
+            refused |= targets_add(spec, 0) != NULL;    /* a reserved node ID: eleven in 2^32 */
         }
         if (!refused) {
             g_run.hits = 0;
@@ -5596,7 +5825,7 @@ static int t_search(const backend_t *be, const t_wanted *want, int count, int ea
     g_run.mode = OUT_CAPTURE;
     g_run.capture = hits;
     g_run.hits_wanted = targets_want((uint64_t)each);
-    (void)engine_run(be, 1, 0, 60.0, 0, 0);
+    (void)engine_run(be, 1, 0, (double)(MTV_TEST_SEARCH_S), 0, 0);
     bad += g_run.hits != (uint64_t)total;
     for (int k = 0; k < g_targets; k++)
         bad += g_target[k].found != (uint64_t)each;
@@ -6277,14 +6506,28 @@ static void print_plan(int nthreads, long long each)
         snprintf(who, sizeof who, "the GPU (%s)", g_cuda.name);
         on = "on ";
     } else if (g_cuda.auto_on) {
-        const int first = g_cuda.cpu_join > 0 ? nthreads : nthreads - cuda_spare(nthreads);
-        snprintf(who, sizeof who, "%d thread%s %s", first, first == 1 ? "" : "s",
-                 g_cuda.cpu_join > 0 ? "and the GPU when it is ready" : "until the GPU is ready");
+        int at_once;
+        const int first = nthreads - cuda_plan(nthreads, &at_once);
+
+        if (!at_once)                           /* the driver is started only if the CPU threads take long */
+            snprintf(who, sizeof who, "%d thread%s (the GPU joins only a longer search)", nthreads,
+                     nthreads == 1 ? "" : "s");
+        else if (g_cuda.cpu_join > 0 && first < nthreads)
+            snprintf(who, sizeof who, "%d thread%s, then %d and the GPU when it is ready", first,
+                     first == 1 ? "" : "s", nthreads);
+        else
+            snprintf(who, sizeof who, "%d thread%s %s", first, first == 1 ? "" : "s",
+                     g_cuda.cpu_join > 0 ? "and the GPU when it is ready" : "until the GPU is ready");
     }
 #endif
 
     /* first of all which build this is: a report of trouble is worth little without it */
-    err_printf("mtvanity %s (source revision %d)\n", MTV_VERSION, MTV_REVISION);
+    err_printf("mtvanity %s (source revision %d%s%s)\n", MTV_VERSION, MTV_REVISION, MTV_BUILD_NOTE,
+               CUDA_BUILD_NOTE);
+#if MTV_ALLOW_RESERVED
+    err_printf("warning: keys for reserved node IDs (!00000000 to !00000009 and !ffffffff) are not "
+               "refused in this build\n");
+#endif
 #ifdef MTV_CUDA
     if (g_cuda.note)
         err_printf("no usable GPU: %s; searching on the CPU\n", g_cuda.why);
@@ -6373,8 +6616,8 @@ int main(int argc, char **argv)
             usage(TO_STDOUT);
             return 0;
         } else if (strcmp(a, "--version") == 0) {
-            out_printf("mtvanity %s (source revision %d)\n%s\nLicense: MIT\n", MTV_VERSION,
-                       MTV_REVISION, MTV_ATTRIBUTION);
+            out_printf("mtvanity %s (source revision %d%s%s)\n%s\nLicense: MIT\n", MTV_VERSION,
+                       MTV_REVISION, MTV_BUILD_NOTE, CUDA_BUILD_NOTE, MTV_ATTRIBUTION);
             return 0;
         } else if (strcmp(a, "--threads") == 0) {
             const long long v = parse_count(next);
@@ -6423,9 +6666,16 @@ int main(int argc, char **argv)
             (void)os_write(TO_STDOUT, ptx, strlen(ptx));
             free(ptx);
             return 0;
+        } else if (strcmp(a, "--gpu") == 0) {
+            const long long v = parse_count(next);
+            if (v < 0 || v > 255)
+                die("--gpu needs the number of a GPU, counted from 0");
+            g_cuda.device = (int)v;
+            i++;
 #  ifdef MTV_CUDA_FAULTS
         } else if (strcmp(a, "--cuda-fault") == 0) {     /* break the kernel in one place, then test */
             g_cuda.fault = next != NULL ? atoi(next) : 0;
+            selftest = 1;                       /* it runs the GPU's checks and nothing else */
             i++;
         } else if (strcmp(a, "--cuda-fail-at") == 0) {   /* lose the GPU after N launches of a search */
             const long long v = parse_count(next);
@@ -6491,7 +6741,8 @@ int main(int argc, char **argv)
 #endif
     if (selftest) {
         int failed;
-        out_printf("mtvanity %s (source revision %d) self-test\n", MTV_VERSION, MTV_REVISION);
+        out_printf("mtvanity %s (source revision %d%s%s) self-test\n", MTV_VERSION, MTV_REVISION,
+                   MTV_BUILD_NOTE, CUDA_BUILD_NOTE);
         failed = self_test(1, NULL);
         if (failed)
             out_printf("%d check(s) FAILED\n", failed);
@@ -6579,6 +6830,7 @@ int main(int argc, char **argv)
         err_printf("mtvanity: warning: %llu candidate(s) failed verification and were "
                    "discarded; please report this\n", atomic_load(&g_run.faults));
 #ifdef MTV_CUDA
+    cuda_report(quiet);
     if (g_cuda.orphan && !g_run.output_failed)  /* the GPU thread is still inside the driver: leave without it */
         _Exit(g_run.hits >= g_run.hits_wanted ? 0 : 3);
 #endif

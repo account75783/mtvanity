@@ -11,3 +11,10 @@ builds/
 builds-*/
 *.exe
 SHA256SUMS*
+
+BUGS.md
+/mtvanity
+/mtvanity-old
+MTreKey.py
+key.json
+g7.txt

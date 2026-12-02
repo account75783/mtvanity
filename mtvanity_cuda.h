@@ -24,8 +24,18 @@
  *     traffic, which measured as the better trade.
  *   - CRC-32 by four tables in shared memory, skipped when no target reads
  *     the node ID; then the CPU's filter, group by group.
- *   - A key that passes is written to a record buffer.  The host derives
- *     the scalar, and the reference code of mtvanity.c rechecks every hit.
+ *   - A key that passes the filter leaves the hot path, and there the GPU
+ *     checks it against the target's whole pattern, character by character
+ *     (CUDA_EXACT).  Only a key a target wants is written to the record
+ *     buffer, so the buffer cannot fill up with keys nobody wants.
+ *   - Leaving the hot path is dear: the other threads of the warp wait.  So
+ *     a target with a node ID and a public-key pattern is filtered on its
+ *     key, with the CRC skipped, only if few keys pass that (CUDA_KEY_BITS).
+ *   - The host derives the scalar of a recorded key, and the reference code
+ *     of mtvanity.c rechecks every hit.
+ *
+ * SETTINGS (BUILD-OPTIONS.md lists them): every #ifndef below can be set
+ * when building, as in -DCUDA_BPS=3.  Nothing is read from the environment.
  *
  * SECURITY
  *   Scalars never leave the host.  Every lane has its own base scalar from
@@ -60,14 +70,63 @@
 #ifndef CUDA_NT
 #  define CUDA_NT 256u           /* threads per block */
 #endif
-#define CUDA_CAP      1024u                     /* candidate records per launch         */
+#ifndef CUDA_CAP
+#  define CUDA_CAP 1024          /* records a launch can hand back */
+#endif
+/*
+ * 1: a key that passes the filter is checked against the whole pattern on
+ * the GPU before it is recorded (the exact stage, see c_exact).  0: the
+ * kernel of V1.2, byte for byte, which records every key that passes the
+ * filter and leaves the rest to the host; a filter that lets through more
+ * keys than CUDA_CAP a launch then loses keys, and the host code can only
+ * choose its filter with that in mind and say so when it happens.
+ */
+#ifndef CUDA_EXACT
+#  define CUDA_EXACT 1
+#endif
+/*
+ * A target with a node ID and a public-key pattern can be filtered on either.
+ * On the key, the CRC-32 is skipped for every key that fails: V1.2 made 9.27
+ * billion keys/s that way on an RTX PRO 4500 against 8.60 with the CRC.  But
+ * a key that passes leaves the hot path for the exact stage, and the other
+ * threads of its warp wait for it.  So the key filters are used only while
+ * together they let through at most one key in 2^CUDA_KEY_BITS; above that
+ * each such target gets the tighter of its two filters, as a rule the node
+ * ID.  10 is an estimate, not a measurement on a GPU.  Counted in a PTX
+ * interpreter, a key costs about 800 instructions and one that passes about
+ * 240 more; with one key in 1024 passing, one warp in 32 pays those at a
+ * given key, about 1% in all, where the CRC for every key cost 7%.  Sixty-
+ * three targets with a one-character key prefix, all on the key, more than
+ * double the instructions.  Without the exact stage there is no choice:
+ * always the tighter.
+ */
+#ifndef CUDA_KEY_BITS
+#  define CUDA_KEY_BITS 10
+#endif
+#define CUDA_KEY_PASS (CUDA_EXACT ? ldexp(1.0, -(CUDA_KEY_BITS)) : 0.0)
+#define CUDA_CAPU     ((unsigned)(CUDA_CAP))
+#define CUDA_BUILD_NOTE (CUDA_EXACT ? "" : ", CUDA_EXACT=0")    /* for the line that names the build */
 #define CUDA_REC      48u                       /* bytes per record                     */
 #define CUDA_STACK    (CUDA_CH * 32u * CUDA_NT)             /* bytes per block          */
 #define CUDA_CKPT     ((CUDA_W / CUDA_CH) * 32u * CUDA_NT)  /* bytes per block          */
 #define CUDA_SHARED   6144u                     /* CRC tables, then 64 filter groups    */
 #define CUDA_BM_BITS  17                        /* bits of a group's GPU bitmap: 2^17   */
-#define CUDA_BM_OFF   (CUDA_SHARED + 64u * 8u)  /* ... then the member values, 64 x 8   */
-#define CUDA_FPAR     (CUDA_BM_OFF + 64u * (1u << (CUDA_BM_BITS - 3)))      /* ... bitmaps */
+/*
+ * The filter as the kernel reads it (cuda_fpar): the first CUDA_SHARED bytes
+ * are copied into shared memory; then the member values, 64 x 8 bytes; with
+ * the exact stage a directory of the members' rules, 64 x 8; the groups'
+ * bitmaps; and with the exact stage the rules themselves.
+ */
+#if CUDA_EXACT
+#  define CUDA_XDIR   (CUDA_SHARED + 64u * 8u)
+#  define CUDA_BM_OFF (CUDA_XDIR + 64u * 8u)
+#  define CUDA_XMAX   72u                       /* rules of one target: a hex key's 64, a node ID's 8 */
+#  define CUDA_XRULES (CUDA_BM_OFF + 64u * (1u << (CUDA_BM_BITS - 3)))
+#  define CUDA_FPAR   (CUDA_XRULES + 64u * CUDA_XMAX * 12u)
+#else
+#  define CUDA_BM_OFF (CUDA_SHARED + 64u * 8u)
+#  define CUDA_FPAR   (CUDA_BM_OFF + 64u * (1u << (CUDA_BM_BITS - 3)))
+#endif
 #define CUDA_DUMP_WIN 2u                        /* windows a dump launch may record     */
 #define CUDA_NREG     360
 #ifndef CUDA_BPS
@@ -110,6 +169,45 @@
 #ifndef CUDA_START_KEYS
 #  define CUDA_START_KEYS 1073741824.0          /* 2^30 */
 #endif
+/*
+ * Under auto the driver is started only for a search that should last at
+ * least this many seconds on the CPU threads alone.  A shorter one is over
+ * before a GPU could help, and a program that never loaded the driver also
+ * leaves at once when it is done: leaving while the driver starts took up to
+ * 1.6 s on the test laptop.
+ */
+#ifndef CUDA_START_S
+#  define CUDA_START_S 1.0
+#endif
+
+/* settings that cannot work are refused when building, not found out on a GPU */
+#if MAX_TARGETS != 64
+#  error "mtvanity_cuda.h lays its filter out for 64 targets"
+#endif
+#if CUDA_EXACT != 0 && CUDA_EXACT != 1
+#  error "CUDA_EXACT must be 0 or 1"
+#endif
+#if CUDA_EXACT && CUDA_FAST
+#  error "CUDA_FAST is an experiment on the V1.2 kernel: it needs CUDA_EXACT=0"
+#endif
+#if CUDA_KEY_BITS < 0 || CUDA_KEY_BITS > 64
+#  error "CUDA_KEY_BITS must be between 0 and 64"
+#endif
+#if CUDA_CAP < 64 || CUDA_CAP > 1048576
+#  error "CUDA_CAP must be between 64 and 1048576"
+#endif
+#if CUDA_NT < 32 || CUDA_NT > 1024 || 1536 % CUDA_NT != 0
+#  error "CUDA_NT must divide 1536 and be at least 32: 32, 48, 64, 96, 128, 192, 256, 384, 512 or 768"
+#endif
+#if CUDA_CH < 2 || CUDA_W % CUDA_CH != 0
+#  error "CUDA_W must be a multiple of CUDA_CH, and CUDA_CH at least 2"
+#endif
+#if CUDA_W < 512 || CUDA_W > 65536
+#  error "CUDA_W must be between 512 and 65536"
+#endif
+#if CUDA_BPS < 1 || CUDA_BPS > 64
+#  error "CUDA_BPS must be between 1 and 64"
+#endif
 #define CUDA_PTX_VERSION "5.0"                  /* PTX ISA 5.0 came with CUDA 8.0       */
 #define CUDA_PTX_TARGET  "sm_50"
 
@@ -147,27 +245,38 @@ typedef unsigned long long cu_dptr;
 CUDA_API(X)
 #undef X
 static int (*cuGetErrorName_opt)(int, const char **);   /* optional: names for error codes */
+static int (*cuDeviceGetCount_opt)(int *);              /* optional: for the message of --gpu */
 
+_Static_assert(sizeof(void *) == sizeof(void (*)(void)), "data and function pointers differ in size");
+
+/*
+ * The library hands out its functions as plain addresses.  They are copied
+ * into the function pointers byte for byte: ISO C has no cast between the
+ * two kinds of pointer, though every system this runs on stores them alike.
+ */
 static int cuda_bind_once(void)
 {
 #ifdef _WIN32
     /* from the system directory only: a DLL planted next to the program is not picked up */
     HMODULE h = LoadLibraryExA(MTV_CUDA_LIB, NULL, 0x00000800 /* LOAD_LIBRARY_SEARCH_SYSTEM32 */);
-    if (h == NULL)
-        return -1;
-#  define X(ret, name, args) \
-    name = (ret (*) args)(void *)GetProcAddress(h, #name); if (name == NULL) return -1;
-    CUDA_API(X)
-    cuGetErrorName_opt = (int (*)(int, const char **))(void *)GetProcAddress(h, "cuGetErrorName");
+    FARPROC sym;
+#  define CUDA_SYM(text) GetProcAddress(h, text)
 #else
-    void *h = dlopen(MTV_CUDA_LIB, RTLD_NOW | RTLD_LOCAL);
+    void *h = dlopen(MTV_CUDA_LIB, RTLD_NOW | RTLD_LOCAL), *sym;
+#  define CUDA_SYM(text) dlsym(h, text)
+#endif
+
     if (h == NULL)
         return -1;
-#  define X(ret, name, args) name = (ret (*) args)dlsym(h, #name); if (name == NULL) return -1;
+#define X(ret, name, args) \
+    sym = CUDA_SYM(#name); if (sym == NULL) return -1; memcpy(&name, &sym, sizeof name);
     CUDA_API(X)
-    cuGetErrorName_opt = (int (*)(int, const char **))dlsym(h, "cuGetErrorName");
-#endif
 #undef X
+    sym = CUDA_SYM("cuGetErrorName");
+    memcpy(&cuGetErrorName_opt, &sym, sizeof cuGetErrorName_opt);
+    sym = CUDA_SYM("cuDeviceGetCount");
+    memcpy(&cuDeviceGetCount_opt, &sym, sizeof cuDeviceGetCount_opt);
+#undef CUDA_SYM
     return 0;
 }
 
@@ -197,11 +306,15 @@ static int cuda_bind(void)
 /*
  * Deliberate faults, for testing the tests: with -DMTV_CUDA_FAULTS the hidden
  * option --cuda-fault N makes the emitter get one thing wrong.  A normal
- * build has no such switch.
+ * build has no such switch.  Fault k is in all three kernels.  100 + k leaves
+ * out the kernel that copies every key out for the self-test, and 200 + k the
+ * test kernel as well: then only the search kernel has the fault, and the
+ * checks that compare values one by one cannot see it.
  */
-#define CUDA_FAULTS 36
+#define CUDA_FAULTS (CUDA_EXACT ? 43 : 36)          /* 37 to 43 break the exact stage */
 #ifdef MTV_CUDA_FAULTS
-#  define FT(k) (p->fault == (k) || (p->fault == 100 + (k) && !p->dump))
+#  define FT(k) (p->fault == (k) || (p->fault == 100 + (k) && !p->dump) || \
+                 (p->fault == 200 + (k) && !p->dump && !p->test))
 #else
 #  define FT(k) 0
 #endif
@@ -209,7 +322,7 @@ static int cuda_bind(void)
 typedef struct {
     char *s;
     size_t n, cap;
-    int nr, nq, lab, fault, dump;
+    int nr, nq, lab, fault, dump, test;             /* dump, test: which kernel is being written */
     int t, s8, zero, c38, c19, x, sqc;              /* shared temporaries (u32 registers)     */
     int cv, ci, crc, idv, jr, g, src, sing, ml, mh, vl, vh, xl, xh;
     int gid, win, nwin, i, nid, ngr, dsl, fast, fsrc, fml, fmh, fvl, fvh;
@@ -618,7 +731,7 @@ static void c_post(ptx_t *p, int key, int kind)
     E("xor.b32 $, $, $;", xh, xh, p->vh);
     E("or.b32 $, $, $;", xl, xl, xh);
     E("setp.eq.u32 %p3, $, 0;", xl);
-    E("@%p3 bra Lh%d;", L);
+    E("@%p3 bra %s%d;", CUDA_EXACT ? "Lhs" : "Lh", L);
     E("bra Lgn%d;", L);
     /*
      * Several targets of one shape.  The CPU's 4096-bit bitmap would let
@@ -660,7 +773,9 @@ static void c_post(ptx_t *p, int key, int kind)
     E("xor.b32 $, $, $;", p->sing, p->sing, p->vh);
     E("or.b32 $, $, $;", p->src, p->src, p->sing);
     E("setp.eq.u32 %p3, $, 0;", p->src);
-    E("@%p3 bra Lh%d;", L);
+    E("@%p3 bra %s%d;", CUDA_EXACT ? "Lhm" : "Lh", L);
+    if (CUDA_EXACT)
+        E("Lgr%d:", L);                             /* back from the exact stage: the next member */
     E("add.u64 #, #, 8;", p->qa, p->qa);
     E("sub.u32 $, $, 1;", xh, xh);
     E("setp.ne.u32 %p0, $, 0;", xh);
@@ -680,7 +795,7 @@ static void c_post(ptx_t *p, int key, int kind)
 static void c_claim(ptx_t *p, const char *full, int L)
 {
     E("atom.global.add.u32 $, [#], 1;", p->xl, p->qC);
-    E("setp.ge.u32 %p0, $, %u;", p->xl, CUDA_CAP);
+    E("setp.ge.u32 %p0, $, %u;", p->xl, CUDA_CAPU);
     E("@%p0 bra %s%d;", full, L);
     E("mul.wide.u32 #, $, %u;", p->qa, p->xl, CUDA_REC);
     E("add.u64 #, #, #;", p->qa, p->qa, p->qC);
@@ -690,12 +805,123 @@ static void c_claim(ptx_t *p, const char *full, int L)
     E("st.global.u32 [#+20], $;", p->qa, FT(31) ? p->nwin : p->win);
 }
 
+#if CUDA_EXACT
+/*
+ * The exact stage.  The first stage compares only the bits that all of a
+ * target's matches share inside one 64-bit quantity: enough to send nearly
+ * every key on its way, but a target that pairs a node ID with a public key,
+ * or one written with ?l, ?d or -i, lets through thousands of keys for every
+ * one it wants.  Recording those filled the record buffer and lost real keys
+ * (V1.2).  So a key that passes the first stage is tried here, out of line,
+ * against every rule of the target's patterns: a rule names one character of
+ * the public key or one digit of the node ID and the symbols allowed there.
+ * Only a key that keeps every rule is recorded; any other goes back to the
+ * first stage, which carries on with the group's next member.
+ *
+ * In: qa points at the member (CUDA_SHARED + 8 * member from the filter's
+ * start), xh is how many members of the group are left, this one included.
+ * A group of one arrives at Lhs, which sets both.  qa and xh are kept for the
+ * way back; vl, vh, g and gp are not touched.  The temporaries of the field
+ * code (t) are free here.
+ *
+ * A rule is three words (cuda_xrule): where the two bytes are that the
+ * symbol can lie in, how to cut it out of them, and the set of symbols
+ * allowed, 64 bits.  Word 8 is the node ID, which is computed here if the
+ * target reads it and the hot path did not.
+ */
+static void c_exact(ptx_t *p, int L, int key)
+{
+    const int t = p->t, off = t, cnt = t + 1, a = t + 2, lo = t + 3, hi = t + 4, wd = t + 5, sh = t + 6,
+              x = t + 7, y = t + 8;
+    const int qr = p->qb, qsave = 17;
+
+    if (p->nq < 18)
+        p->nq = 18;
+    E("Lhs%d:", L);                                 /* a group of one: its only member */
+    E("ld.shared.u32 $, [#+24];", p->xl, p->gp);
+    E("cvt.u64.u32 #, $;", p->qa, p->xl);
+    E("shl.b64 #, #, 3;", p->qa, p->qa);
+    E("add.u64 #, #, #;", p->qa, p->qa, p->qF);
+    E("mov.u32 $, 1;", p->xh);
+    E("Lhm%d:", L);
+    E("ld.global.u32 $, [#+%u];", off, p->qa, CUDA_XDIR);           /* where its rules are */
+    E("ld.global.u32 $, [#+%u];", cnt, p->qa, CUDA_XDIR + 4);       /* how many; bit 8: it reads the node ID */
+    E("cvt.u64.u32 #, $;", qr, off);
+    E("add.u64 #, #, #;", qr, qr, p->qF);
+    E("and.b32 $, $, 0x100;", x, cnt);
+    E("setp.eq.u32 %p0, $, 0;", x);
+    E("@%p0 bra Lhk%d;", L);
+    E("setp.ne.u32 %p0, $, 0;", p->nid);            /* the hot path has it already */
+    E("@%p0 bra Lhk%d;", L);
+    E("mov.u64 #, #;", qsave, p->qa);
+    c_crc(p, key);
+    if (!FT(41))
+        E("not.b32 $, $;", p->idv, p->crc);
+    E("mov.u64 #, #;", p->qa, qsave);
+    E("Lhk%d:", L);
+    E("and.b32 $, $, 0xff;", cnt, cnt);
+    E("setp.eq.u32 %p0, $, 0;", cnt);               /* no rule at all: record it */
+    E("@%p0 bra Lhr%d;", L);
+    E("Lhl%d:", L);
+    E("ld.global.u32 $, [#+0];", a, qr);
+    E("ld.global.u32 $, [#+4];", lo, qr);
+    E("ld.global.u32 $, [#+8];", hi, qr);
+    for (int half = 0; half < 2; half++) {          /* the byte the symbol starts in, then the next one */
+        const int v = half ? y : x;
+
+        if (half)
+            E("shr.u32 $, $, 9;", wd, a);
+        E("and.b32 $, $, 15;", wd, half ? wd : a);
+        E("mov.u32 $, 0;", v);                      /* word 9: nothing there */
+        for (int j = 0; j < 8; j++) {
+            E("setp.eq.u32 %p0, $, %d;", wd, j);
+            E("selp.u32 $, $, $, %p0;", v, key + j, v);
+        }
+        E("setp.eq.u32 %p0, $, 8;", wd);
+        E("selp.u32 $, $, $, %p0;", v, p->idv, v);
+        E("shr.u32 $, $, %d;", sh, a, half && !FT(38) ? 13 : 4);
+        E("and.b32 $, $, 31;", sh, sh);
+        E("shr.u32 $, $, $;", v, v, sh);
+        E("and.b32 $, $, 0xff;", v, v);
+    }
+    E("shl.b32 $, $, 8;", x, x);
+    E("or.b32 $, $, $;", x, x, y);
+    E("shr.u32 $, $, 18;", sh, a);
+    E("and.b32 $, $, 15;", sh, sh);
+    E("shr.u32 $, $, $;", x, x, sh);
+    E("shr.u32 $, $, 22;", sh, a);
+    if (!FT(43))
+        E("and.b32 $, $, $;", x, x, sh);            /* the symbol */
+    E("setp.lt.u32 %p0, $, %d;", x, FT(42) ? 16 : 32);
+    E("selp.u32 $, $, $, %p0;", lo, lo, hi);
+    E("and.b32 $, $, 31;", x, x);
+    E("shr.u32 $, $, $;", lo, lo, x);
+    E("and.b32 $, $, 1;", lo, lo);
+    if (!FT(37)) {
+        E("setp.eq.u32 %p0, $, 0;", lo);
+        E("@%p0 bra %s%d;", FT(40) ? "Lgn" : "Lgr", L);             /* not allowed there: not this target */
+    }
+    E("add.u64 #, #, 12;", qr, qr);
+    E("sub.u32 $, $, 1;", cnt, cnt);
+    if (FT(39))
+        E("setp.gt.u32 %p0, $, 1;", cnt);           /* as a fault: the last rule is not looked at */
+    else
+        E("setp.ne.u32 %p0, $, 0;", cnt);
+    E("@%p0 bra Lhl%d;", L);
+    E("Lhr%d:", L);                                 /* every rule holds */
+}
+#endif
+
 /* the out-of-line blocks collected so far */
 static void c_flush(ptx_t *p)
 {
     for (int n = 0; n < p->nhit; n++) {
         const int L = p->hit[n][0], key = p->hit[n][1];
+#if CUDA_EXACT
+        c_exact(p, L, key);
+#else
         E("Lh%d:", L);
+#endif
         c_claim(p, "Lx", L);
         c_jr(p, p->hit[n][2]);
         E("st.global.u32 [#+24], $;", p->qa, p->jr);
@@ -794,6 +1020,7 @@ static void c_test_kernel(ptx_t *p)
 {
     int a, b, r, T[4];
 
+    p->test = 1;
     c_begin(p, "mtv_test");
     a = c_reg(p, 8); b = c_reg(p, 8); r = c_reg(p, 8);
     for (int k = 0; k < 4; k++)
@@ -806,9 +1033,24 @@ static void c_test_kernel(ptx_t *p)
         E("setp.eq.u32 %p0, $, %d;", p->nwin, op);
         E("@%p0 bra Lop%d;", op);
     }
+#if CUDA_EXACT
+    E("setp.eq.u32 %p0, $, 6;", p->nwin);
+    E("@%p0 bra Lop6;");
+#endif
     c_crc(p, a);                                            /* 5: CRC-32 of a */
     E("not.b32 $, $;", r, p->crc);
+#if CUDA_EXACT
+    for (int j = 1; j < 8; j++)                             /* Lend stores eight words */
+        E("mov.u32 $, 0;", r + j);
+#endif
     E("bra Lend;");
+#if CUDA_EXACT
+    E("Lop6:");                                             /* 6: the filter, both stages, on a */
+    E("mov.u32 $, 0;", p->win);
+    E("mov.u32 $, 0;", p->i);
+    c_post(p, a, 0);
+    E("ret;");
+#endif
     E("Lop0:"); c_mul(p, r, a, b); E("bra Lend;");
     E("Lop1:"); c_sq(p, r, a); E("bra Lend;");
     E("Lop2:"); c_sqadd(p, r, a, b); E("bra Lend;");
@@ -827,6 +1069,7 @@ static void c_walk_kernel(ptx_t *p, int dump)
     const int lp = 13, tp = 14, pq = 15, cq = 16;          /* u64: lane record, table, stack, checkpoint */
 
     p->dump = dump;
+    p->test = 0;
     c_begin(p, dump ? "mtv_dump" : "mtv_walk");
     p->nq = 17;
     uM = c_reg(p, 8); vM = c_reg(p, 8); bias = c_reg(p, 8); nvm = c_reg(p, 8); P = c_reg(p, 8);
@@ -1013,6 +1256,7 @@ static char *cuda_ptx(int fault)
 static struct {
     int      state;                 /* 0: not tried yet, 1: usable, -1: not usable (see why) */
     char     why[240], name[100];
+    int      device;                /* --gpu: which of the driver's GPUs, from 0             */
     int      fault;                 /* --cuda-fault, in builds that have it                  */
     int      auto_on;               /* --backend auto, and there is a driver library to try  */
     int      forced;                /* --backend cuda                                        */
@@ -1020,6 +1264,8 @@ static struct {
     int      async;                 /* this run brings the GPU up beside a CPU search        */
     atomic_int ran;                 /* the GPU has finished a launch of this run             */
     atomic_int park;                /* the CPU threads that only bridged the start-up stop   */
+    atomic_int go;                  /* auto: the search is long enough to start the driver   */
+    atomic_int entered;             /* the GPU worker has gone to start the driver           */
     atomic_int up;                  /* the GPU worker is back from starting the driver       */
     int      orphan;                /* the search ended first: nobody waits for that worker  */
     int      note;                  /* auto without a GPU: the plan says so, and why         */
@@ -1030,6 +1276,8 @@ static struct {
                                     /* again: the GPU's start-up is over and they search on  */
     char     lost_why[200];
     double   rate;                  /* keys per second of this run's first launch            */
+    atomic_ullong dropped;          /* this run: records that did not fit into their launch  */
+    atomic_int   over_warned;       /* ... and the warning about it has been given           */
     int      err_rc;                /* the first driver call that failed, and its error      */
     const char *err_call;
     unsigned fail_at;               /* --cuda-fail-at, in builds that have it                */
@@ -1059,6 +1307,7 @@ typedef struct {
     unsigned  launches;             /* finished in this search (for --cuda-fail-at)          */
     int       dead;
     int       raw;                  /* a test reads the records itself                       */
+    const target_t *xt;             /* a check's own target: the exact stage tests against it */
 } cuda_walk_t;
 
 PRINTF_LIKE(1, 2)
@@ -1289,8 +1538,18 @@ static int cuda_start(void)
         return g_cuda.state > 0 ? 0 : -1;
     if (cuda_bind() != 0)
         return cuda_fail("no NVIDIA driver library (%s) was found", MTV_CUDA_LIB);
-    if ((rc = cuInit(0)) != 0 || (rc = cuDeviceGet(&dev, 0)) != 0)
+    if ((rc = cuInit(0)) != 0)
         return cuda_fail("the NVIDIA driver found no usable GPU (%s)", cuda_errname(rc, e, sizeof e));
+    if ((rc = cuDeviceGet(&dev, g_cuda.device)) != 0) {
+        int count = -1;
+
+        if (g_cuda.device == 0)
+            return cuda_fail("the NVIDIA driver found no usable GPU (%s)", cuda_errname(rc, e, sizeof e));
+        if (cuDeviceGetCount_opt != NULL && cuDeviceGetCount_opt(&count) == 0 && count >= 0)
+            return cuda_fail("there is no GPU %d: the NVIDIA driver found %d, numbered from 0 (%s)",
+                             g_cuda.device, count, cuda_errname(rc, e, sizeof e));
+        return cuda_fail("there is no GPU %d (%s)", g_cuda.device, cuda_errname(rc, e, sizeof e));
+    }
     cuda_phase(0, &t);
     if (cuDeviceGetName(g_cuda.name, (int)sizeof g_cuda.name, dev) != 0)
         snprintf(g_cuda.name, sizeof g_cuda.name, "GPU");
@@ -1333,9 +1592,9 @@ static int cuda_start(void)
         (rc = cuStreamCreate(&g_cuda.stream, 0)) != 0)
         return cuda_fail("not enough free memory on %s (%s)", g_cuda.name, cuda_errname(rc, e, sizeof e));
     for (int s = 0; s < 2; s++)
-        if ((rc = cuMemAlloc_v2(&g_cuda.d_cand[s], 16 + CUDA_CAP * CUDA_REC)) != 0 ||
+        if ((rc = cuMemAlloc_v2(&g_cuda.d_cand[s], 16 + CUDA_CAPU * CUDA_REC)) != 0 ||
             (rc = cuMemAlloc_v2(&g_cuda.d_fpar[s], CUDA_FPAR)) != 0 ||
-            (rc = cuMemAllocHost_v2((void **)&g_cuda.h_cand[s], 16 + CUDA_CAP * CUDA_REC)) != 0 ||
+            (rc = cuMemAllocHost_v2((void **)&g_cuda.h_cand[s], 16 + CUDA_CAPU * CUDA_REC)) != 0 ||
             (rc = cuMemAllocHost_v2((void **)&g_cuda.h_fpar[s], CUDA_FPAR)) != 0 ||
             (rc = cuEventCreate(&g_cuda.ev[s], 1)) != 0)        /* waiting blocks */
             return cuda_fail("not enough free memory on %s (%s)", g_cuda.name, cuda_errname(rc, e, sizeof e));
@@ -1359,12 +1618,100 @@ static int cuda_available(void)
     return cuda_start() == 0;
 }
 
-/* the kernel's view of a filter: CRC tables, a record per group, member values, the groups' bitmaps */
-static void cuda_fpar(uint8_t *buf, const filter_t *f)
+#if CUDA_EXACT
+/*
+ * One rule of a pattern as the exact stage reads it (c_exact).  A symbol of a
+ * key lies in one byte or straddles two, pk[b] and pk[b + 1]:
+ *     symbol = (((pk[b] << 8) | pk[b + 1]) >> shift) & mask
+ * The kernel has the key as eight 32-bit words, so each of the two bytes is
+ * named by its word and its shift inside the word.  Word 8 stands for the
+ * node ID and word 9 for nothing, a zero byte.  The fields of the first word:
+ *     bits 0-3 word of the first byte, 4-8 its shift, 9-12 word of the second
+ *     byte, 13-17 its shift, 18-21 the final shift, 22-27 the mask.
+ * The other two words are the 64 allowed symbols, bit v for symbol v.
+ */
+static void cuda_xrule(uint32_t rec[3], int form, const rule_t *r)
+{
+    unsigned w0, s0, w1 = 9, s1 = 0, shift, mask = 15;
+
+    if (form == FORM_ID) {                          /* a hex digit of the node ID, the first on top */
+        w0 = 8;
+        s0 = 28u - 4u * r->pos;
+        shift = 8;
+    } else if (form == FORM_KEYHEX) {               /* two hex digits to a byte, the high one first */
+        w0 = r->pos / 8;
+        s0 = 8 * (r->pos / 2 % 4);
+        shift = r->pos % 2 ? 8 : 12;
+    } else {                                        /* base64: six bits from bit 6 * pos, high bit first */
+        const unsigned n = 6 * r->pos, byte = n / 8;
+
+        w0 = byte / 4;
+        s0 = 8 * (byte % 4);
+        if (byte + 1 < 32) {
+            w1 = (byte + 1) / 4;
+            s1 = 8 * ((byte + 1) % 4);
+        }
+        shift = 10 - n % 8;
+        mask = 63;
+    }
+    rec[0] = w0 | s0 << 4 | w1 << 9 | s1 << 13 | shift << 18 | mask << 22;
+    rec[1] = (uint32_t)r->allowed;
+    rec[2] = (uint32_t)(r->allowed >> 32);
+}
+
+/* What the kernel does with a rule, in C: the tests compare the two. */
+static int cuda_xrule_holds(const uint32_t rec[3], const uint32_t key[8], uint32_t id)
+{
+    const uint32_t a = rec[0];
+    const unsigned w0 = a & 15, s0 = (a >> 4) & 31, w1 = (a >> 9) & 15, s1 = (a >> 13) & 31;
+    const uint32_t x = ((w0 < 8 ? key[w0] : w0 == 8 ? id : 0) >> s0) & 0xff;
+    const uint32_t y = ((w1 < 8 ? key[w1] : w1 == 8 ? id : 0) >> s1) & 0xff;
+    const uint32_t symbol = (((x << 8) | y) >> ((a >> 18) & 15)) & (a >> 22);
+
+    return (int)(((symbol < 32 ? rec[1] : rec[2]) >> (symbol & 31)) & 1);
+}
+
+/*
+ * The rules of target t, for the exact stage: up to CUDA_XMAX of them.  The
+ * pattern the first stage did not read comes first, so that a key which only
+ * the first stage liked is sent back after a rule or two.  Returns how many.
+ */
+static unsigned cuda_xrules(uint32_t *rec, const target_t *t, int id_first)
+{
+    unsigned n = 0;
+
+    for (int pass = 0; pass < 2; pass++) {
+        const pattern_t *pt = (pass == 0) == (id_first != 0) ? &t->id : &t->key;
+        for (unsigned i = 0; i < pt->count && n < CUDA_XMAX; i++)
+            cuda_xrule(rec + 3 * n++, pt->form, &pt->rule[i]);
+    }
+    return n;
+}
+#endif
+
+/*
+ * The kernel's view of a filter: CRC tables, a record per group, member
+ * values, the groups' bitmaps, and for the exact stage every member's rules.
+ * xt, if given, stands in for every member's target: a check's own filter.
+ */
+static void cuda_fpar(uint8_t *buf, const filter_t *f, const target_t *xt)
 {
     uint32_t *w = (uint32_t *)(void *)buf;
 
     memset(buf, 0, CUDA_FPAR);
+#if CUDA_EXACT
+    for (unsigned g = 0; g < f->groups; g++)
+        for (unsigned m = f->group[g].first; m < (unsigned)f->group[g].first + f->group[g].count; m++) {
+            const target_t *t = xt != NULL ? xt : &g_target[f->member[m]];
+            const unsigned at = CUDA_XRULES + m * CUDA_XMAX * 12u;
+
+            w[CUDA_XDIR / 4 + 2 * m] = at;
+            w[CUDA_XDIR / 4 + 2 * m + 1] = cuda_xrules(w + at / 4, t, f->group[g].source != SRC_ID) |
+                                           (t->id.count != 0 ? 0x100u : 0u);
+        }
+#else
+    (void)xt;
+#endif
     for (int q = 0; q < 4; q++)
         memcpy(w + 256 * q, CRC_TAB[q], 1024);
     memcpy(buf + CUDA_SHARED, f->member_value, 64 * 8);
@@ -1398,7 +1745,7 @@ static int cuda_queue(cuda_walk_t *w, int s, unsigned nwin, int dump, const filt
         f = filter_current();
     flags = f->groups | (f->need_id ? 256u : 0u);
     if (w->slot_f[s] != f) {
-        cuda_fpar(g_cuda.h_fpar[s], f);
+        cuda_fpar(g_cuda.h_fpar[s], f, w->xt);
         if (CUDA_TRY(cuMemcpyHtoDAsync_v2, g_cuda.d_fpar[s], g_cuda.h_fpar[s], CUDA_FPAR, g_cuda.stream) != 0)
             return -1;
         w->slot_f[s] = f;
@@ -1408,7 +1755,7 @@ static int cuda_queue(cuda_walk_t *w, int s, unsigned nwin, int dump, const filt
            CUDA_TRY(cuLaunchKernel, dump ? g_cuda.f_dump : g_cuda.f_walk, g_cuda.blocks, 1, 1,
                     CUDA_NT, 1, 1, 0, g_cuda.stream, args, NULL) != 0 ||
            CUDA_TRY(cuMemcpyDtoHAsync_v2, g_cuda.h_cand[s], g_cuda.d_cand[s],
-                    16 + CUDA_CAP * CUDA_REC, g_cuda.stream) != 0 ||
+                    16 + CUDA_CAPU * CUDA_REC, g_cuda.stream) != 0 ||
            CUDA_TRY(cuEventRecord, g_cuda.ev[s], g_cuda.stream) != 0 ? -1 : 0;
 }
 
@@ -1417,6 +1764,139 @@ static void cuda_retire(cuda_walk_t *w, unsigned lane)
     w->gone[lane] = 1;
     w->reseed[w->nreseed++] = lane;
 }
+
+static void format_count(char *out, size_t n, double count);
+
+#if !CUDA_EXACT
+/*
+ * The chance that a random key passes the first stage of a filter, and the
+ * chance that one of its targets wants the key.  Where the first is far
+ * larger than the second the filter is loose: most of the keys it lets
+ * through are wanted by nobody.
+ */
+static double cuda_filter_pass(const filter_t *f)
+{
+    double pass = 0.0;
+
+    for (unsigned g = 0; g < f->groups; g++) {
+        const double one = ldexp(1.0, -__builtin_popcountll(f->group[g].mask));
+        const double all = one * (f->group[g].count > 1 ? (double)f->group[g].count : 1.0);
+        pass += all < 1.0 ? all : 1.0;
+    }
+    return pass < 1.0 ? pass : 1.0;
+}
+
+static double cuda_filter_want(const filter_t *f)
+{
+    double want = 0.0;
+
+    for (unsigned g = 0; g < f->groups; g++)
+        for (unsigned m = f->group[g].first; m < (unsigned)f->group[g].first + f->group[g].count; m++)
+            want += g_target[f->member[m]].chance;
+    return want < 1.0 ? want : 1.0;
+}
+#endif
+
+/*
+ * The share of the keys a filter lets through that a launch of `keys` keys
+ * can report.  With the exact stage only wanted keys are reported, and a
+ * launch that finds more of them than it has records for has lost nothing
+ * the search needs.  Without it (CUDA_EXACT=0) a loose filter fills the
+ * records with keys nobody wants, and the wanted one is lost with the rest.
+ */
+static double cuda_kept(const filter_t *f, double keys)
+{
+#if CUDA_EXACT
+    (void)f;
+    (void)keys;
+    return 1.0;
+#else
+    const double passes = cuda_filter_pass(f) * keys;
+
+    if (passes <= (double)CUDA_CAPU || cuda_filter_pass(f) <= 2.0 * cuda_filter_want(f))
+        return 1.0;
+    return (double)CUDA_CAPU / passes;
+#endif
+}
+
+/*
+ * A launch found `dropped` keys more than it has records for.  With the
+ * exact stage each of them was a key some target wanted, so they are only
+ * counted, for the summary of a search that ends short of its keys.  Without
+ * it, and with a loose filter, wanted keys are among those that did not fit:
+ * that is said at once, the first time.
+ */
+static void cuda_overflowed(const filter_t *f, unsigned dropped, unsigned nwin)
+{
+    atomic_fetch_add(&g_cuda.dropped, dropped);
+#if CUDA_EXACT
+    (void)f;
+    (void)nwin;
+#else
+    /* a search says so; the self-test overflows on purpose */
+    if (g_run.mode != OUT_CAPTURE && cuda_filter_pass(f) > 2.0 * cuda_filter_want(f) &&
+        !atomic_exchange(&g_cuda.over_warned, 1)) {
+        char count[40];
+
+        format_count(count, sizeof count, cuda_filter_pass(f) * (double)g_cuda.lanes * CUDA_GW * nwin);
+        cuda_say("mtvanity: warning: the GPU's filter lets through about %s keys a launch for these targets, "
+                 "and a launch can report %u: keys are being missed.\n"
+                 "          This build has CUDA_EXACT=0.  The default build checks the whole pattern on the "
+                 "GPU and has no such limit.", count, CUDA_CAPU);
+    }
+#endif
+}
+
+/* After a search: launches that found more keys than they could report, where that matters. */
+static void cuda_report(int quiet)
+{
+    const unsigned long long dropped = atomic_load(&g_cuda.dropped);
+    char count[40];
+
+    if (dropped == 0)
+        return;
+    format_count(count, sizeof count, (double)dropped);
+    if (atomic_load(&g_cuda.over_warned))           /* only without the exact stage, see cuda_overflowed */
+        err_printf("mtvanity: warning: in all, %s keys that passed the GPU's filter went unchecked, and "
+                   "wanted keys were missed among them\n", count);
+    else if (!quiet && g_run.hits < g_run.hits_wanted)
+        err_printf("note: the GPU's launches found %s more keys for these targets than they could report "
+                   "(%u a launch)\n", count, CUDA_CAPU);
+}
+
+#if CUDA_EXACT
+/*
+ * Does the key of a record fit the whole pattern of a target of the filter it
+ * was found under?  The exact stage records no other key, so a record that
+ * does not is a kernel that does something else than its rules say: it counts
+ * as a fault, like a key the reference does not confirm.  (A key with a
+ * reserved node ID fits its pattern too; the host turns it down later.)
+ */
+static int cuda_record_fits(const filter_t *f, const uint32_t *rec)
+{
+    uint64_t words[4];
+    uint8_t pk[32];
+    uint32_t id;
+
+    memcpy(words, rec + 4, 32);
+    words_to_bytes(pk, words);
+    id = crc32_ref(pk, 32);
+    for (unsigned g = 0; g < f->groups; g++) {
+        const fgroup_t *grp = &f->group[g];
+        const uint64_t v = (grp->source == SRC_ID ? (uint64_t)id : words[grp->source]) & grp->mask;
+
+        if (grp->count == 0 && v == grp->value)     /* FILTER_NONE: no target, and the kernel has no rule to apply */
+            return 1;
+        for (unsigned m = grp->first; m < (unsigned)grp->first + grp->count; m++) {
+            const target_t *t = &g_target[f->member[m]];
+
+            if (f->member_value[m] == v && pattern_matches_key(&t->key, pk) && pattern_matches_id(&t->id, id))
+                return 1;
+        }
+    }
+    return 0;
+}
+#endif
 
 /*
  * Wait for the launch in slot s and act on its records.  A record names a
@@ -1433,20 +1913,30 @@ static int cuda_finish(cuda_walk_t *w, int s)
 
     if (CUDA_TRY(cuEventSynchronize, g_cuda.ev[s]) != 0)
         return -1;
-    n = c[0] < CUDA_CAP ? c[0] : CUDA_CAP;
-    w->overflow += c[0] > CUDA_CAP;
+    n = c[0] < CUDA_CAPU ? c[0] : CUDA_CAPU;
+    if (c[0] > CUDA_CAPU) {                         /* more keys than records: the rest went unseen */
+        w->overflow++;
+        if (!w->raw)
+            cuda_overflowed(f, c[0] - CUDA_CAPU, nwin);
+    }
     for (unsigned r = 0; r < n && !w->raw; r++) {
         const uint32_t *rec = c + 4 + 12 * r;
         const unsigned l = rec[0];
         uint64_t words[4];
         lane_t at;
 
-        if (atomic_load_explicit(&g_run.stop, memory_order_relaxed) && rec[2] != 0xffffffffu)
-            continue;                               /* every key is found: the rest is not wanted */
         if (l >= g_cuda.lanes || rec[1] >= nwin || (rec[2] >= CUDA_GW && rec[2] != 0xffffffffu)) {
             atomic_fetch_add(&g_run.faults, 1);     /* not a record this kernel can write */
             continue;
         }
+#if CUDA_EXACT
+        if (rec[2] != 0xffffffffu && !cuda_record_fits(f, rec)) {
+            atomic_fetch_add(&g_run.faults, 1);     /* nor a key this kernel may record */
+            continue;
+        }
+#endif
+        if (atomic_load_explicit(&g_run.stop, memory_order_relaxed) && rec[2] != 0xffffffffu)
+            continue;                               /* every key is found: the rest is not wanted */
         if (w->gone[l])
             continue;
         if (rec[2] == 0xffffffffu) {                /* the centre met a table point */
@@ -1505,18 +1995,44 @@ static void cuda_lost(cuda_walk_t *w)
 }
 
 /*
- * How many of a search's CPU threads wait until the GPU's start-up is over
- * (see CUDA_START_FREE).  CPUs the search leaves idle anyway count as free,
- * and at most one thread in eight waits.  With threads bound to CPUs it is
- * the first CPUs that stay free: see engine_run.
+ * More keys per second than one CPU thread does with its best kernel.  The
+ * best measured, on Zen 5 cores, were 208 million with AVX-512, 50 million
+ * with AVX2 and 27 million with the scalar kernel.
  */
-static int cuda_spare(int cpu_threads)
+static double cuda_cpu_bound(void)
 {
-    int spare = CUDA_START_FREE - (os_cpu_count() - cpu_threads);
+#ifdef MTV_X86
+    if (BACKEND_AVX512.available())
+        return 250e6;
+    if (BACKEND_AVX2.available())
+        return 60e6;
+#endif
+    return 35e6;
+}
 
+/*
+ * How a search under auto begins.  *at_once says that the driver is started
+ * straight away: the search is sure to last CUDA_START_S seconds, because
+ * no CPU is fast enough to end it sooner.  Otherwise engine_run starts the
+ * driver when it has seen how fast the CPU threads are, or never.
+ *
+ * Returns how many of the CPU threads wait until the GPU's start-up is over
+ * (see CUDA_START_FREE): none unless the driver starts at once.  CPUs the
+ * search leaves idle anyway count as free, and at most one thread in eight
+ * waits.  With threads bound to CPUs it is the first CPUs that stay free:
+ * see engine_run.  No worker may be running.
+ */
+static int cuda_plan(int cpu_threads, int *at_once)
+{
+    const int cpus = os_cpu_count();
+    const double expected = g_targets == 0 ? 0.0 : targets_expected_keys();
+    int spare = CUDA_START_FREE - (cpus - cpu_threads);
+
+    *at_once = g_targets == 0 ||
+               expected >= CUDA_START_S * cuda_cpu_bound() * (cpu_threads < cpus ? cpu_threads : cpus);
     if (spare > cpu_threads / 8)
         spare = cpu_threads / 8;
-    if (spare < 0 || g_targets == 0 || targets_expected_keys() < CUDA_START_KEYS)
+    if (spare < 0 || !*at_once || g_targets == 0 || expected < CUDA_START_KEYS)
         spare = 0;
     return spare;
 }
@@ -1577,16 +2093,34 @@ static int cuda_quick_check(cuda_walk_t *w);
 static void cuda_seed(void *state)
 {
     cuda_walk_t *w = (cuda_walk_t *)state;
-    unsigned n;
+    const int async = g_cuda.async;                 /* read once: engine_run clears it when the run is over, */
+    unsigned n;                                     /* and this thread may still be inside the driver then   */
     double t;
 
     memset(w, 0, sizeof *w);
     w->dead = 1;
     g_cuda.err_rc = 0;
+    if (async) {
+        /*
+         * Wait until engine_run has seen that the search is long enough to
+         * be worth a GPU (CUDA_START_S).  A short search ends first, and has
+         * then never touched the driver.
+         */
+        while (!atomic_load(&g_cuda.go)) {
+            if (atomic_load(&g_run.stop))
+                return;
+            sleep_ms(5);
+        }
+        atomic_store(&g_cuda.entered, 1);           /* from here on engine_run does not wait for this thread */
+        if (atomic_load(&g_run.stop)) {
+            atomic_store(&g_cuda.up, 1);
+            return;
+        }
+    }
     t = cuda_start() != 0 ? -1.0 : 0.0;
     atomic_store(&g_cuda.up, 1);
     if (t < 0.0) {                                  /* the CPU threads are searching already */
-        if (g_cuda.async && g_cuda.say && !atomic_load(&g_run.stop))
+        if (async && g_cuda.say && !atomic_load(&g_run.stop))
             cuda_say("no usable GPU: %s; searching on the CPU", g_cuda.why);
         atomic_store(&g_cuda.none, 1);
         return;
@@ -1609,7 +2143,7 @@ static void cuda_seed(void *state)
         cuda_lost(w);
         return;
     }
-    if (g_cuda.async && !atomic_load(&g_run.stop)) {    /* never search with a kernel that was not just checked */
+    if (async && !atomic_load(&g_run.stop)) {       /* never search with a kernel that was not just checked */
         const int bad = cuda_quick_check(w);
         cuda_phase(6, &t);
         if (bad) {
@@ -1670,6 +2204,15 @@ static void cuda_window(void *state, const walk_dump *dump)
         const double want = CUDA_LAUNCH_S / per_window;
         w->nwin = want < 1.0 ? 1 : want > 16.0 ? 16 : (unsigned)want;      /* rounded down */
     }
+#if !CUDA_EXACT
+    {   /* a loose filter: no more windows than three quarters of the records can take */
+        const filter_t *f = filter_current();
+        const double passes = cuda_filter_pass(f) * (double)g_cuda.lanes * CUDA_GW;
+
+        if (cuda_filter_pass(f) > 2.0 * cuda_filter_want(f) && passes * w->nwin > 0.75 * CUDA_CAPU)
+            w->nwin = passes >= 0.75 * CUDA_CAPU ? 1 : (unsigned)(0.75 * CUDA_CAPU / passes);
+    }
+#endif
     w->t_last = now;
     if (w->nreseed != 0) {                          /* rare: empty the pipeline first */
         if ((w->inflight != 0 && cuda_finish(w, w->head) != 0) || cuda_reseed(w) != 0)
@@ -1689,7 +2232,7 @@ static void cuda_drain(void *state)
     }
     for (int s = 0; s < 2; s++)
         if (g_cuda.h_cand[s] != NULL)
-            secure_zero(g_cuda.h_cand[s], 16 + CUDA_CAP * CUDA_REC);
+            secure_zero(g_cuda.h_cand[s], 16 + CUDA_CAPU * CUDA_REC);
     if (w->lane != NULL)
         secure_zero(w->lane, g_cuda.lanes * sizeof(lane_t));
     if (w->centre != NULL)
@@ -1732,6 +2275,29 @@ static void cuda_fe(fe *r, const uint32_t w[8])
     fe_add(r, r, &top);
 }
 
+/*
+ * The lanes a check looks at: the ones it asks for, at the edges of warps and
+ * blocks, on any GPU.  A small one (a single multiprocessor, or memory for
+ * one block only) has no lane 256 and its last block is its first, so a lane
+ * that lies beyond the last one or repeats an earlier one moves to a free one.
+ */
+static void cuda_test_lanes(unsigned *pick, unsigned count, unsigned n)
+{
+    for (unsigned k = 0; k < count; k++) {
+        unsigned lane = pick[k] < n ? pick[k] : n - 1, e = 0;
+
+        while (e < k) {
+            if (pick[e] == lane) {
+                lane = (lane + 37) % n;             /* n has at least 32 lanes, far more than a check asks for */
+                e = 0;
+            } else {
+                e++;
+            }
+        }
+        pick[k] = lane;
+    }
+}
+
 /* one launch of nwin windows, waited for, its records acted on */
 static int cuda_run1(cuda_walk_t *w, unsigned nwin, int dump, const filter_t *f)
 {
@@ -1768,7 +2334,7 @@ static int cuda_field_core(unsigned bad[6])
         die("out of memory");
     memset(bad, 0, 6 * sizeof bad[0]);
     (void)cuCtxSetCurrent(g_cuda.ctx);
-    cuda_fpar(g_cuda.h_fpar[0], &FILTER_NONE);
+    cuda_fpar(g_cuda.h_fpar[0], &FILTER_NONE, NULL);
     ok = cuMemAlloc_v2(&d_io, N * 96) == 0 &&
          cuMemcpyHtoD_v2(g_cuda.d_fpar[0], g_cuda.h_fpar[0], CUDA_FPAR) == 0;
     for (unsigned op = 0; op < 6 && ok; op++) {
@@ -1846,8 +2412,11 @@ static void cuda_test_field(void)
 /*
  * Plant the key at candidate j of lane l as a target of some shape; 0 if it
  * is found and ends its base.  A launch tries over a hundred million keys, so
- * every planted target fixes at least 48 bits: a 32-bit node ID alone would
- * be matched by another key of the same launch once in 35 launches.
+ * the planted targets of shapes 0 to 5 and 8 fix at least 48 bits: a 32-bit
+ * node ID alone would be matched by another key of the same launch once in 35
+ * launches.  Shapes 6 and 7 must be loose, and another key of the launch can
+ * fit them about once in 30,000 launches: their caller tries a second key
+ * before it counts a failure.
  */
 static int cuda_plant(cuda_walk_t *w, unsigned l, unsigned j, int shape)
 {
@@ -1866,10 +2435,58 @@ static int cuda_plant(cuda_walk_t *w, unsigned l, unsigned j, int shape)
         snprintf(spec, sizeof spec, "id:%08" PRIx32 "+keyhex:%.8s", crc32_ref(pk, 32), hex);
     else if (shape <= 3)                            /* a pattern inside key word 1, 2 or 3 */
         snprintf(spec, sizeof spec, "keyhex:%.*s%.12s", 16 * shape, dots, hex + 16 * shape);
-    else                                            /* read by its node ID: alone (5) or among three (4) */
+    else if (shape <= 5)                            /* both patterns again: alone (5) or among three (4) */
         snprintf(spec, sizeof spec, "id:%08" PRIx32 "+keyhex:%.6s", crc32_ref(pk, 32), hex);
+    else if (shape == 6) {
+        /*
+         * A node ID with so short a key prefix that the prefix alone lets
+         * through at least eight times as many keys of a launch as there are
+         * records.  V1.2 filtered such a target on its prefix and lost the
+         * key in the crowd.
+         */
+        const double keys = (double)g_cuda.lanes * CUDA_GW;
+        int digits = 2;
+
+        while (digits < 6 && keys / ldexp(1.0, 4 * (digits + 1)) >= 8.0 * CUDA_CAPU)
+            digits++;
+        snprintf(spec, sizeof spec, "id:%08" PRIx32 "+keyhex:%.*s", crc32_ref(pk, 32), digits, hex);
+    } else if (shape == 7) {
+        /*
+         * A pattern the first stage can hardly see: every letter of the key's
+         * base64 form as ?u or ?l, the other characters left open.  The
+         * letters of a class share one bit at most, so the filter lets
+         * through a key in every few dozen, far more than there are records,
+         * and only the exact stage can find this one among them.
+         */
+        char b64[45];
+        size_t n = 0;
+
+        base64_encode(b64, pk, 32);
+        n += (size_t)snprintf(spec, sizeof spec, "key:");
+        for (int i = 0; i < 42; i++) {
+            const char ch = b64[i];
+            n += (size_t)snprintf(spec + n, sizeof spec - n, "%s",
+                                  ch >= 'A' && ch <= 'Z' ? "?u" : ch >= 'a' && ch <= 'z' ? "?l" : ".");
+        }
+    } else {
+        /*
+         * Shape 8: the key's target comes second, behind one with the same
+         * key digits and another node ID.  The first stage cannot tell the
+         * two apart; the exact stage must turn the first down and go on to
+         * the second.
+         */
+        const uint32_t id = crc32_ref(pk, 32);
+        uint32_t other = id ^ 0x5a5a5a5au;
+
+        if (node_id_reserved(other))
+            other = id ^ 0x3c3c3c3cu;
+        snprintf(spec, sizeof spec, "id:%08" PRIx32 "+keyhex:%.6s,id:%08" PRIx32 "+keyhex:%.6s", other, hex, id,
+                 hex);
+    }
     targets_clear();
-    if (targets_add(spec, 0) == NULL) {             /* refused: a reserved node ID, five in 2^32 */
+    if (targets_add(spec, 0) != NULL) {             /* refused: a reserved node ID, eleven in 2^32 */
+        bad += !node_id_reserved(crc32_ref(pk, 32));    /* any other reason is a mistake in this test */
+    } else {
         if (shape == 4)
             bad += targets_add("id:12345678+keyhex:000000", 0) != NULL ||
                    targets_add("id:9abcdef0+keyhex:ffffff", 0) != NULL;
@@ -1879,7 +2496,14 @@ static int cuda_plant(cuda_walk_t *w, unsigned l, unsigned j, int shape)
         g_run.hits_wanted = targets_want(1);
         atomic_store(&g_run.stop, 0);
         filter_reset();
+        /*
+         * With the exact stage the key filter, however loose: this is where
+         * the kernel is tested, whatever a search would choose.  Without it,
+         * the filter a GPU search has.
+         */
+        g_filter_key_pass = CUDA_EXACT ? 2.0 : 0.0;
         filter_publish();
+        g_filter_key_pass = 2.0;
         bad += cuda_run1(w, 1, 0, NULL) != 0;
         bad += g_run.hits != 1 || memcmp(hits[0].secret, sk, 32) != 0;
         bad += memcmp(before.base, w->lane[l].base, 32) == 0 || w->lane[l].win != 0;
@@ -1894,9 +2518,45 @@ static int cuda_plant(cuda_walk_t *w, unsigned l, unsigned j, int shape)
     return bad;
 }
 
+#if CUDA_EXACT
+/*
+ * One launch for a pattern of four letter classes.  The first stage reads two
+ * bits of it and lets a key in four through; a key in 37 fits, still far more
+ * than a launch has records.  cuda_finish compares every record with the
+ * whole pattern, so a kernel that skips a rule or misreads one, and so
+ * records keys that do not fit, is caught by the fault count.  0 if a key
+ * came back.
+ */
+static int cuda_crowd(cuda_walk_t *w)
+{
+    const out_mode_t saved_mode = g_run.mode;
+    hit_t hit;
+    int bad;
+
+    targets_clear();
+    bad = targets_add("key:?u?l?u?l", 0) != NULL;
+    g_run.mode = OUT_CAPTURE;
+    g_run.capture = &hit;
+    g_run.hits = 0;
+    g_run.hits_wanted = targets_want(1);
+    atomic_store(&g_run.stop, 0);
+    filter_reset();
+    filter_publish();
+    bad += cuda_run1(w, 1, 0, NULL) != 0 || g_run.hits != 1;
+    filter_reset();
+    targets_clear();
+    g_run.mode = saved_mode;
+    g_run.hits_wanted = 0;
+    g_run.capture = NULL;
+    secure_zero(&hit, sizeof hit);
+    return bad;
+}
+#endif
+
 static void cuda_test_walk(int full)
 {
-    const unsigned n = g_cuda.lanes, pick[8] = {0, 1, 31, 32, 255, 256, n - 257, n - 1};
+    const unsigned n = g_cuda.lanes;
+    unsigned pick[8] = {0, 1, 31, 32, CUDA_NT - 1, CUDA_NT, n - 1 - (n > CUDA_NT ? CUDA_NT : 2), n - 1};
     static const unsigned place[] = {CUDA_W, CUDA_W + 17, 0, CUDA_GW - 1, CUDA_W + 16, CUDA_W - 16, CUDA_W - 15,
                                      CUDA_W + 1, CUDA_W - 1, 1, CUDA_GW - 16, CUDA_GW - 17};
     static const int shape_of[] = {5, 1, 0, 2, 3, 4, 5, 0, 4, 1, 2, 3};
@@ -1909,6 +2569,7 @@ static void cuda_test_walk(int full)
 
     if (map == NULL || dump == NULL)
         die("out of memory");
+    cuda_test_lanes(pick, 8, n);
     targets_clear();
     filter_reset();
     atomic_store(&g_run.stop, 0);
@@ -1971,6 +2632,24 @@ static void cuda_test_walk(int full)
     t_check(bad == 0 && atomic_load(&g_run.faults) == 0,
             "backend cuda: a key planted in a window is found, and one key ends its base");
 
+    /*
+     * Targets whose filter lets through far more keys of a launch than it has
+     * records for.  The keys sit in the last walks and near the centre of the
+     * window, which is reached last: by then a kernel that records all the
+     * filter lets through has long run out of records.
+     */
+    bad = cuda_plant(w, pick[7], CUDA_W + 5, 6) != 0 && cuda_plant(w, pick[6], CUDA_W - 7, 6) != 0;
+#if CUDA_EXACT
+    bad += cuda_plant(w, pick[7], CUDA_W - 11, 7) != 0 && cuda_plant(w, pick[6], CUDA_W + 9, 7) != 0;
+    bad += (unsigned)cuda_plant(w, pick[5], CUDA_W + 2, 8);
+#endif
+    t_check(bad == 0 && atomic_load(&g_run.faults) == 0,
+            "backend cuda: a key is found among far more keys that pass the filter than a launch can record");
+#if CUDA_EXACT
+    t_check(cuda_crowd(w) == 0 && atomic_load(&g_run.faults) == 0,
+            "backend cuda: every key a launch records fits the whole pattern of its target");
+#endif
+
     if (full) {
         hit_t hit;
 
@@ -2012,6 +2691,176 @@ static void cuda_test_walk(int full)
     free(dump);
 }
 
+#if CUDA_EXACT
+/* Make pk fit the public-key pattern pt; with miss < pt->count, in all but that rule. */
+static void cuda_fit(uint8_t pk[32], const pattern_t *pt, unsigned miss, uint64_t *rnd)
+{
+    const unsigned bits = FORMS[pt->form].bits;
+
+    for (unsigned i = 0; i < pt->count; i++) {
+        const uint64_t possible = form_possible(pt->form, pt->rule[i].pos);
+        const uint64_t set = i == miss ? possible & ~pt->rule[i].allowed : pt->rule[i].allowed;
+        unsigned v = 0, skip;
+
+        *rnd = *rnd * 6364136223846793005ULL + 1442695040888963407ULL;
+        skip = (unsigned)((*rnd >> 33) % (unsigned)__builtin_popcountll(set));
+        while (!((set >> v) & 1) || skip-- > 0)
+            v++;
+        for (unsigned b = 0; b < bits; b++) {
+            const int at = form_bit(pt->form, pt->rule[i].pos, b);
+            if (at >= 0)
+                pk[at / 8] = (uint8_t)((pk[at / 8] & ~(1u << (at % 8))) | (((v >> b) & 1u) << (at % 8)));
+        }
+    }
+}
+
+/*
+ * The filter with both its stages, on keys chosen for it.  For each set of
+ * targets 16 blocks of keys go through the test kernel: random keys, keys
+ * made to fit a target's public-key pattern (its node ID then fits by luck
+ * or after a few tries), and keys that miss a target by one character.  The
+ * kernel must record exactly the keys that the pattern matcher of mtvanity.c
+ * accepts, each once, and nothing else.
+ */
+static void cuda_test_exact(int full)
+{
+    enum { N = 16 * CUDA_NT };
+    static const struct {
+        const char *spec;
+        int fold;
+    } sets[] = {
+        {"id:7+key:zz", 0},                         /* filtered on the key; the node ID is computed for the few */
+        {"id:ab+key:Q,id:ab+key:R,id:ab+key:?d", 0},    /* three that the first stage cannot tell apart */
+        {"key:?l?u?l?u?l", 0},                      /* no fixed bit: every key reaches the exact stage */
+        {"key:fQg?d", 0},                           /* symbols on both sides of 32 */
+        {"key:Mesh", 0},
+        {"key:mesh", 1},
+        {"key:*ZQ8=", 0},                           /* the last characters: half of one lies past the key */
+        {"keyhex:*c0ff5e", 0},
+        {"keyhex:?d?l.?h", 0},
+        {"id:5", 0},
+        {"id:*a7", 0},
+        {"id:?d?l", 0},
+        {"id:c0+key:?l", 0},                        /* filtered on the node ID */
+        {"id:d.+keyhex:*e", 0},
+        {"a1,b2,c3,d4,e5,f6,key:AA,key:BB,key:CC,keyhex:0000,keyhex:1111,id:1+key:xy,id:2+key:xy,"
+         "id:3+keyhex:*77,key:?d?d?d,id:*00,id:*ff,key:*A=", 0},
+    };
+    uint32_t (*io)[24] = (uint32_t (*)[24])malloc(N * 96), *c = (uint32_t *)malloc(16 + CUDA_CAPU * CUDA_REC);
+    uint8_t *want = (uint8_t *)malloc(N), *got = (uint8_t *)malloc(N);
+    uint64_t rnd = 0;
+    unsigned wrong = 0, wanted_keys = 0, turned_away = 0;
+    cu_dptr d_io = 0;
+    int ok;
+
+    if (io == NULL || c == NULL || want == NULL || got == NULL)
+        die("out of memory");
+    os_random(&rnd, sizeof rnd);
+    (void)cuCtxSetCurrent(g_cuda.ctx);
+    ok = cuMemAlloc_v2(&d_io, N * 96) == 0;
+    for (size_t k = 0; k < (full ? ARRAY_LEN(sets) : 3) && ok; k++) {
+        const filter_t *f;
+        unsigned flags, op = 6, n, sum = 0;
+        void *args[8] = {&d_io, &g_cuda.d_tab, &g_cuda.d_scr, &g_cuda.d_cand[0], &g_cuda.d_fpar[0],
+                         &g_cuda.d_dump, &op, &flags};
+
+        targets_clear();
+        if (targets_add(sets[k].spec, sets[k].fold) != NULL) {
+            wrong++;                                /* a set that does not parse is a mistake in this test */
+            continue;
+        }
+        (void)targets_want(1);
+        filter_reset();
+        filter_publish();
+        f = filter_current();
+        flags = f->groups | (f->need_id ? 256u : 0u);
+
+        os_random(io, N * 96);
+        memset(want, 0, N);
+        memset(got, 0, N);
+        for (unsigned i = 0; i < N; i++) {
+            const target_t *t = &g_target[(i / 16) % (unsigned)g_targets];
+            uint8_t pk[32];
+            uint32_t id = 0;
+
+            for (int tries = 0; tries < 64; tries++) {
+                if (tries > 0)
+                    os_random(io[i], 32);
+                memcpy(pk, io[i], 32);
+                pk[31] &= 0x7f;                     /* a public key is below 2^255 */
+                if (i % 16 >= 12)                   /* fits the key pattern; from 14 on the node ID as well */
+                    cuda_fit(pk, &t->key, ~0u, &rnd);
+                else if (i % 16 >= 10 && t->key.count != 0)     /* misses it by one character */
+                    cuda_fit(pk, &t->key, (i / 16) % t->key.count, &rnd);
+                id = crc32_ref(pk, 32);
+                if (i % 16 < 14 || pattern_matches_id(&t->id, id))
+                    break;
+            }
+            memcpy(io[i], pk, 32);
+            for (int j = 0; j < g_targets; j++)
+                want[i] |= pattern_matches_key(&g_target[j].key, pk) && pattern_matches_id(&g_target[j].id, id);
+            if (want[i] && sum + 24 >= CUDA_CAPU) {     /* more than the records hold: a key nobody wants */
+                memset(io[i], 0x55, 32);
+                memcpy(pk, io[i], 32);
+                id = crc32_ref(pk, 32);
+                want[i] = 0;
+                for (int j = 0; j < g_targets; j++)
+                    want[i] |= pattern_matches_key(&g_target[j].key, pk) &&
+                               pattern_matches_id(&g_target[j].id, id);
+            }
+            sum += want[i];
+            /* the rules in C must say the same as the matcher: this needs no GPU, but the keys are here */
+            for (int j = 0; j < g_targets; j++) {
+                uint32_t rules[3 * CUDA_XMAX];
+                const unsigned count = cuda_xrules(rules, &g_target[j], (i + (unsigned)j) & 1);
+                int holds = 1;
+
+                for (unsigned r = 0; r < count; r++)
+                    holds &= cuda_xrule_holds(rules + 3 * r, io[i], id);
+                wrong += holds != (pattern_matches_key(&g_target[j].key, pk) &&
+                                   pattern_matches_id(&g_target[j].id, id));
+            }
+        }
+        cuda_fpar(g_cuda.h_fpar[0], f, NULL);
+        ok = cuMemcpyHtoD_v2(g_cuda.d_fpar[0], g_cuda.h_fpar[0], CUDA_FPAR) == 0 &&
+             cuMemcpyHtoD_v2(d_io, io, N * 96) == 0 &&
+             cuMemsetD32_v2(g_cuda.d_cand[0], 0, 1) == 0 &&
+             cuLaunchKernel(g_cuda.f_test, 16, 1, 1, CUDA_NT, 1, 1, 0, NULL, args, NULL) == 0 &&
+             cuMemcpyDtoH_v2(c, g_cuda.d_cand[0], 16 + CUDA_CAPU * CUDA_REC) == 0;
+        n = ok ? c[0] : 0;
+        wrong += n > CUDA_CAPU || n != sum;
+        for (unsigned r = 0; r < n && r < CUDA_CAPU; r++) {
+            const uint32_t *rec = c + 4 + 12 * r;
+            const unsigned i = rec[0];
+
+            if (i >= N || rec[1] != 0 || rec[2] != CUDA_W || memcmp(rec + 4, io[i], 32) != 0 ||
+                (rec[3] != crc32_ref((const uint8_t *)io[i], 32) && (rec[3] != 0 || f->need_id))) {
+                wrong++;
+                continue;
+            }
+            got[i]++;
+        }
+        for (unsigned i = 0; i < N; i++) {
+            wrong += got[i] != want[i];
+            wanted_keys += want[i];
+            turned_away += !want[i];
+        }
+        filter_reset();
+    }
+    t_check(ok && wrong == 0,
+            "cuda: the filter records the %u keys their targets want and none of the %u others", wanted_keys,
+            turned_away);
+    targets_clear();
+    if (d_io != 0)
+        (void)cuMemFree_v2(d_io);
+    secure_zero(io, N * 96);
+    free(io);
+    free(c);
+    free(want);
+    free(got);
+}
+#endif
+
 /*
  * The check a search under --backend auto makes while the CPU threads are
  * already searching: the field code against the scalar code, keys of four
@@ -2024,11 +2873,16 @@ static int cuda_quick_check(cuda_walk_t *w)
 {
     static const unsigned at[] = {0, 1, CUDA_W - CUDA_CH, CUDA_W - 1, CUDA_W, CUDA_W + 1,
                                   CUDA_W + CUDA_CH + 1, CUDA_GW - 2, CUDA_GW - 1};
-    const unsigned n = g_cuda.lanes, pick[4] = {0, CUDA_NT - 1, CUDA_NT, n - 1};
-    const unsigned pl = n - 2, pj = CUDA_W + 2 * CUDA_CH + 1;
+    const unsigned n = g_cuda.lanes;
+    unsigned pick[5] = {0, CUDA_NT - 1, CUDA_NT, n - 1, n - 2};     /* four to compare, one to plant a key in */
+    const unsigned pj = CUDA_W + 2 * CUDA_CH + 1;
+    unsigned pl;
     const size_t slot = (size_t)CUDA_DUMP_WIN * CUDA_GW * 36;
     uint32_t *map = (uint32_t *)calloc(n, 4), *dump = (uint32_t *)malloc((size_t)CUDA_GW * 36);
     filter_t *f = (filter_t *)xalloc_aligned(sizeof *f);
+#if CUDA_EXACT
+    target_t *xt = (target_t *)xalloc_aligned(sizeof *xt);
+#endif
     const uint32_t *c = g_cuda.h_cand[0];
     lane_t before[4];
     unsigned bad[6], wrong = 0;
@@ -2038,6 +2892,8 @@ static int cuda_quick_check(cuda_walk_t *w)
 
     if (map == NULL || dump == NULL)
         die("out of memory");
+    cuda_test_lanes(pick, 5, n);
+    pl = pick[4];
     wrong += !cuda_field_core(bad);
     for (int k = 0; k < 6; k++)
         wrong += bad[k];
@@ -2068,27 +2924,108 @@ static int cuda_quick_check(cuda_walk_t *w)
     id = crc32_ref(pk, 32);
     memset(f, 0, sizeof *f);
     f->groups = 1;
+    f->group[0].single = 1;
+    f->group[0].count = 1;
+#if CUDA_EXACT
+    {
+        /*
+         * Through both stages: the first reads three bytes of the key and
+         * lets a few keys of the launch through; the second must keep the
+         * planted one, by its eight node-ID digits and six key digits, and
+         * turn every other away.
+         */
+        char spec[64], hex[65];
+
+        hex_encode(hex, pk, 32);
+        snprintf(spec, sizeof spec, "id:%08" PRIx32 "+keyhex:%.6s", id, hex);
+        if (target_parse(xt, spec, strlen(spec), 0) != NULL) {      /* a reserved node ID: the key alone */
+            snprintf(spec, sizeof spec, "keyhex:%.16s", hex);
+            ok = ok && target_parse(xt, spec, strlen(spec), 0) == NULL;
+        }
+        memcpy(&f->group[0].value, pk, 8);
+        f->group[0].mask = 0xffffffu;
+        f->group[0].value &= f->group[0].mask;
+        f->group[0].source = 0;
+        f->member_value[0] = f->group[0].value;
+        w->xt = xt;
+    }
+#else
     f->need_id = 1;
     f->group[0].mask = 0xffffffffu;
     f->group[0].value = id;
     f->group[0].source = SRC_ID;
-    f->group[0].single = 1;
-    f->group[0].count = 1;
     f->member_value[0] = id;
+#endif
     w->raw = 1;
     ok = ok && cuda_run1(w, 1, 0, f) == 0;
     w->raw = 0;
-    for (unsigned r = 0; ok && r < (c[0] < CUDA_CAP ? c[0] : CUDA_CAP); r++) {
+    w->xt = NULL;
+    for (unsigned r = 0; ok && r < (c[0] < CUDA_CAPU ? c[0] : CUDA_CAPU); r++) {
         const uint32_t *rec = c + 4 + 12 * r;
-        found |= rec[0] == pl && rec[1] == 0 && rec[2] == pj && rec[3] == id && memcmp(rec + 4, pk, 32) == 0;
+#if CUDA_EXACT
+        const int id_ok = rec[3] == id || xt->id.count == 0;        /* computed only for a target that reads it */
+#else
+        const int id_ok = rec[3] == id;
+#endif
+        found |= rec[0] == pl && rec[1] == 0 && rec[2] == pj && id_ok && memcmp(rec + 4, pk, 32) == 0;
     }
+#if CUDA_EXACT
+    found = found && c[0] == 1;                     /* no other key of the launch fits: 2^-30 at most */
+#endif
     w->slot_f[0] = w->slot_f[1] = NULL;             /* f is about to go */
     secure_zero(sk, sizeof sk);
     secure_zero(before, sizeof before);
     xfree_aligned(f);
+#if CUDA_EXACT
+    xfree_aligned(xt);
+#endif
     free(map);
     free(dump);
     return ok && wrong == 0 && found ? 0 : -1;
+}
+
+/*
+ * The filter a GPU search builds for targets with both patterns: on the key
+ * while their key filters together pass few enough keys, else on the node ID.
+ * A search without a GPU keeps the CPU's rule.  No GPU is needed for this.
+ */
+static void cuda_test_policy(void)
+{
+    static const struct {
+        const char *spec;
+        double loose;                               /* the share of keys its key filters let through together */
+    } sets[] = {
+        {"id:c0ffee11+key:D", 1.0 / 64},
+        {"id:c0ffee11+key:De", 1.0 / 4096},
+        {"id:c0ffee11+key:Dead", 1.0 / 16777216},
+        {"id:c0ffee11+key:De,id:c0ffee11+key:Ad,id:c0ffee22+key:Be,id:c0ffee22+key:Ef,id:c0ffee33+key:Ca", 5.0 / 4096},
+        {"id:c0ffee11+keyhex:dead,id:c0ffee22+key:Beef,key:Me", 1.0 / 65536 + 1.0 / 16777216},
+    };
+    filter_t *f = (filter_t *)xalloc_aligned(sizeof *f);
+    unsigned bad = 0;
+
+    for (size_t k = 0; k < ARRAY_LEN(sets); k++) {
+        const int on_id = sets[k].loose > CUDA_KEY_PASS;
+
+        targets_clear();
+        if (targets_add(sets[k].spec, 0) != NULL) {
+            bad++;
+            continue;
+        }
+        (void)targets_want(1);
+        g_filter_key_pass = CUDA_KEY_PASS;
+        filter_build(f);
+        bad += f->need_id != on_id;
+        for (unsigned g = 0; g < f->groups; g++)    /* the target with a key alone stays on its key */
+            for (unsigned m = f->group[g].first; m < (unsigned)f->group[g].first + f->group[g].count; m++)
+                bad += (f->group[g].source == SRC_ID) != (on_id && g_target[f->member[m]].id.count != 0);
+        g_filter_key_pass = 2.0;
+        filter_build(f);
+        bad += f->need_id != 0;
+    }
+    targets_clear();
+    xfree_aligned(f);
+    t_check(bad == 0, "cuda: targets with both patterns get the filter a GPU search needs (no GPU needed)");
 }
 
 /* What can be checked without a GPU: the tables, the batched seeding, the kernel text. */
@@ -2143,6 +3080,7 @@ static void cuda_test_host(void)
     free(centre);
     free(tab);
     free(ptx);
+    cuda_test_policy();
 }
 
 static void cuda_self_test(int full)
@@ -2150,6 +3088,9 @@ static void cuda_self_test(int full)
     const out_mode_t saved_mode = g_run.mode;
 
     cuda_test_field();
+#if CUDA_EXACT
+    cuda_test_exact(full);
+#endif
     cuda_test_walk(full);
     g_run.mode = saved_mode;
     if (full)
@@ -2166,9 +3107,12 @@ static void cuda_usage(int to)
         "                     if the GPU is clearly the faster\n"
         "  --threads N        with a GPU under auto: N CPU threads, and they keep\n"
         "                     searching beside the GPU (default: every CPU, until it is ready)\n"
+        "  --gpu N            which GPU, counted from 0 (default 0); for several GPUs\n"
+        "                     run the program once for each\n"
         "  --cuda-ptx         print the GPU kernel (PTX text) and exit\n"
-        "Without a usable GPU, or if it fails during a search, a line on stderr says\n"
-        "why and the search runs on the CPU.\n";
+        "A search the CPU ends within about a second never starts the GPU.  Without a\n"
+        "usable GPU, or if it fails during a search, a line on stderr says why and the\n"
+        "search runs on the CPU.\n";
 
     (void)os_write(to, text, sizeof text - 1);
 }

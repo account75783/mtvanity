@@ -18,11 +18,13 @@ Take someone else's ID on purpose and expect to get T-hunted: the people whose m
 
 ## Status
 
-**As of 2026-11-26, mtvanity is the fastest Meshtastic vanity key generator we know of:** 6.66 billion keys per second on a 32-core AMD Zen 5 machine, and 516 to 558 million on a laptop (Intel i9-14900HX, AVX2). The only other tool for Meshtastic keys we found with a published speed reports under 1 million keys per second on a desktop CPU. That comparison comes from a web search on 2026-11-25, not from a survey, so tell us if you know a faster one.
+**As of 2026-11-26, mtvanity is the fastest Meshtastic vanity key generator we know of:** 9.09 to 9.43 billion keys per second on one NVIDIA RTX PRO 4500 Blackwell GPU (V1.2, measured 2026-11-28 and 2026-11-29), 6.66 billion on a 32-core AMD Zen 5 machine, and 516 to 558 million on a laptop (Intel i9-14900HX, AVX2). The only other tool for Meshtastic keys we found with a published speed reports under 1 million keys per second on a desktop CPU. That comparison comes from a web search on 2026-11-25, not from a survey, so tell us if you know a faster one.
 
-**Release:** V1.2 (2026-11-28). Prebuilt binaries for Linux and Windows are on the [Releases page](https://github.com/account75783/mtvanity/releases); see [Verifying a release](#verifying-a-release) before running one.
+**This source is V1.3, source revision 8 (2026-11-30).** The prebuilt binaries on the [Releases page](https://github.com/account75783/mtvanity/releases) are still V1.2 (2026-11-28); see [Verifying a release](#verifying-a-release) before running one. On a GPU the V1.2 binaries can miss keys: see [Known issue in V1.2](#known-issue-in-v12).
 
-**New in V1.2: search on an NVIDIA GPU.** Both prebuilt binaries have the CUDA backend from source revision 6. A search starts on the CPU at once and moves to the GPU when it is ready, if the GPU is clearly the faster. On an RTX 4080 Laptop GPU it did 4.56 billion keys per second averaged over two minutes at full power, 6.6 to 7.2 billion for the first seconds from cool, and 3.3 billion with the GPU held to about 40 W (2026-11-27). That laptop's CPU does 0.5 to 0.56 billion. It needs the NVIDIA driver and nothing else, and it has run on that one GPU only. Without a usable GPU the program says why and searches on the CPU. See [Searching on a GPU](#searching-on-a-gpu) and [CUDA.md](CUDA.md).
+**New in V1.3: the GPU no longer loses keys.** In V1.2 a target that pairs a node ID with a short public-key pattern, or one written with `?l`, `?d` or `-i`, could let through far more keys than a GPU launch can report, and real hits were dropped without a word. Now the GPU checks a key against the whole pattern before it reports it, and a node ID with a short key prefix is filtered on the node ID. **The new GPU kernel has not run on a real GPU yet.** It was written and tested on a machine without one, against a stand-in driver that runs the kernel on the CPU. Run `./mtvanity --self-test` on your GPU before you rely on it. A build with `-DCUDA_EXACT=0` has the V1.2 kernel, byte for byte. See [What changed in V1.3](#what-changed-in-v13).
+
+**New in V1.2: search on an NVIDIA GPU.** Both prebuilt binaries have the CUDA backend from source revision 6. A search starts on the CPU at once and moves to the GPU when it is ready, if the GPU is clearly the faster. On an RTX 4080 Laptop GPU it did 4.56 billion keys per second averaged over two minutes at full power, 6.6 to 7.2 billion for the first seconds from cool, and 3.3 billion with the GPU held to about 40 W (2026-11-27). That laptop's CPU does 0.5 to 0.56 billion. On an RTX PRO 4500 Blackwell Server Edition in the cloud it did 9.09 billion (2026-11-28) and 9.43 billion (2026-11-29). It needs the NVIDIA driver and nothing else, and it has run on those two GPUs only. Without a usable GPU the program says why and searches on the CPU. See [Searching on a GPU](#searching-on-a-gpu) and [CUDA.md](CUDA.md).
 
 **New in V1.2: the AVX-512 kernel in the prebuilt binaries.** Source revision 5 added it. On a CPU with AVX-512 IFMA (Intel since Ice Lake, AMD since Zen 4) the search has a third kernel to choose from. It has been measured on two machines: about 4.1 times as fast as the AVX2 kernel on AMD Zen 5 (6.66 billion keys per second on 32 cores) and about 3.5 times on an Intel Xeon. See [Performance](#performance).
 
@@ -41,6 +43,7 @@ Take someone else's ID on purpose and expect to get T-hunted: the people whose m
 - The changes for the V1.2 release were made by Claude Opus 5.5 (`claude-opus-5-5`) on 2026-11-28: the move to the CPU when there is no usable GPU or it fails during a search, the rule that the CPU threads stop only for a GPU that is clearly faster, the Linux build for older systems, and these documents.
 - The V1.2 fixes of 2026-11-28 were made by Claude Fable 5.2 (`claude-fable-5-2`) on the human's laptop, to a list of problems the human had measured: CPU threads beside a GPU time their kernels again when the GPU's start-up is over, two CPUs stay free on Linux while the driver starts, and the valgrind reports were traced to the driver's libraries.
 - Claude Opus 5.5 (`claude-opus-5-5`) reviewed those fixes and tested them again on a cloud machine the same day.
+- The V1.3 changes (source revisions 7 and 8) were made by Claude Fable 5.2 (`claude-fable-5-2`) on 2026-11-29 and 2026-11-30, on a cloud machine without a GPU, to a list of problems the human had found on two GPUs: the GPU's exact check of every key it reports, the switch for reserved node IDs, the delayed start of the driver, and the build options.
 
 ## What it does
 
@@ -57,7 +60,7 @@ From firmware 2.8, a Meshtastic node ID is the CRC-32 of the node's 32-byte X255
 - **Windows uses at most 64 logical CPUs.** A machine with more than 64 will only cost you money on Windows: the extra cores sit idle. Linux uses up to 1024.
 - **Systems:** Debian 12/13, Windows 11, Android (Termux).
 - **The prebuilt Linux binary needs glibc 2.29 or newer**, which covers Debian 11, Ubuntu 20.04, RHEL 9, Amazon Linux 2023 and everything newer. It is linked dynamically so that it can load the NVIDIA driver, and needs nothing but glibc. On an older system, or one without glibc such as Alpine, build from source. The Windows `.exe` needs nothing.
-- **GPU (optional):** an NVIDIA GPU with its driver, on Linux (also WSL2) or Windows. No CUDA toolkit is needed, to build or to run. The GPU kernel is PTX ISA 5.0 for `sm_50`. PTX ISA 5.0 came with CUDA 8.0, and NVIDIA documents CUDA 8.0 as needing driver 367.48 or newer on Linux and 369.30 or newer on Windows. `sm_50` covers GPUs of compute capability 5.0 and later: the Maxwell generation (GeForce GTX 750 Ti, GTX 900 series) and everything since. **Tried on one GPU only:** an RTX 4080 Laptop GPU with driver 610.88. Without a driver or a usable GPU the program says why and searches on the CPU.
+- **GPU (optional):** an NVIDIA GPU with its driver, on Linux (also WSL2) or Windows. No CUDA toolkit is needed, to build or to run. The GPU kernel is PTX ISA 5.0 for `sm_50`. PTX ISA 5.0 came with CUDA 8.0, and NVIDIA documents CUDA 8.0 as needing driver 367.48 or newer on Linux and 369.30 or newer on Windows. `sm_50` covers GPUs of compute capability 5.0 and later: the Maxwell generation (GeForce GTX 750 Ti, GTX 900 series) and everything since. **Tried on two GPUs, both with the V1.2 kernel:** an RTX 4080 Laptop GPU with driver 610.88, and an RTX PRO 4500 Blackwell Server Edition with drivers 595.112.07 (Ubuntu 24.04) and 580.95.05 (Amazon Linux 2023). Without a driver or a usable GPU the program says why and searches on the CPU.
 
 ### How long a full 8-digit ID takes
 
@@ -77,6 +80,7 @@ Measured:
 | 2 cloud Xeon cores (Sapphire Rapids) | 60 M | about 71 s |
 | 2 cloud Xeon cores (Emerald Rapids), with AVX-512 | 171 M | about 25 s |
 | AWS EC2 c8a, 32 cores (AMD EPYC, Zen 5), with AVX-512 | 6,663 M | about 0.65 s |
+| AWS EC2 g7.2xlarge, one NVIDIA RTX PRO 4500 Blackwell GPU (V1.2, by the human) | 9,090 M | about 0.47 s |
 
 Predicted from core counts and multiply speeds, **not measured**; treat each as good to within a factor of two:
 
@@ -146,6 +150,20 @@ pkg install -y git clang && git clone https://github.com/account75783/mtvanity.g
 
 Already have the source? Skip the clone and run only the `gcc` or `clang` part. To measure speed, run `./mtvanity --benchmark`.
 
+Everything that can be set is set on the build line, with `-DNAME=VALUE`. The program reads no setting from the environment. [BUILD-OPTIONS.md](BUILD-OPTIONS.md) lists the options.
+
+### Keys for reserved node IDs
+
+By default mtvanity refuses the node IDs the firmware reserves, `!00000000` to `!00000009` and `!ffffffff`. To make keys for them anyway, set the switch in the first lines of `mtvanity.c`:
+
+```
+#define ALLOW_INVALID_KEYGEN Y
+```
+
+or leave the file alone and add `-DALLOW_INVALID_KEYGEN=Y` to the build line. Any value other than `Y` or `N` stops the build. Such a build names the setting in its first line (`mtvanity V1.3 (source revision 8, ALLOW_INVALID_KEYGEN=Y)`) and warns at the start of every search.
+
+Think twice before using such a key. Firmware up to 2.8.2 uses 4 to 9 like any other node ID, but the firmware's main branch (not yet released) replaces a key that maps to any of 0 to 9 with a random new one at boot, so the ID would be lost at that update. 0 to 3 and `!ffffffff` mean something special on every version: 0 is "no sender" and `!ffffffff` is broadcast.
+
 ### With an NVIDIA GPU
 
 Add `-DMTV_CUDA`, and keep `mtvanity_cuda.h` next to `mtvanity.c`. Nothing else is installed: the program loads the NVIDIA driver when it starts, and says why and searches on the CPU if there is none.
@@ -165,10 +183,11 @@ x86_64-w64-mingw32-gcc -O3 -s -static -Wa,-muse-unaligned-vector-move -DMTV_CUDA
 - **Do not add `-static` on Linux with `-DMTV_CUDA`.** A static Linux program cannot load the driver: glibc's linker warns that a static program using `dlopen` needs the shared libraries of the same glibc version at run time, and a static test program crashed when it tried (2026-11-27).
 - **Windows is unaffected:** the static `.exe` loads `nvcuda.dll` from the system directory if it is there.
 - The MSYS2 line with `-DMTV_CUDA` has not been run.
+- **If the new kernel gives trouble on your GPU,** add `-DCUDA_EXACT=0`. That build has the V1.2 kernel. It says `CUDA_EXACT=0` in its first line, picks the tighter filter for every target and warns when keys go unchecked, but it can still miss keys (see [Known issue in V1.2](#known-issue-in-v12)).
 
 ### Release binaries
 
-The binaries on the [Releases page](https://github.com/account75783/mtvanity/releases) are built with the lines below, on Debian 13 under WSL. Both have the GPU backend, and both search on the CPU where there is no usable GPU.
+The V1.2 binaries on the [Releases page](https://github.com/account75783/mtvanity/releases) were built with the lines below, on Debian 13 under WSL. For V1.3 put `V1.3` in the file names. Both have the GPU backend, and both search on the CPU where there is no usable GPU.
 
 Linux x86_64. A static program cannot load the NVIDIA driver, so this one is linked dynamically. It is built inside a Debian 11 root filesystem, with Debian 11's own gcc (10.2) and glibc (2.31). So it runs on any Linux with glibc 2.29 or newer, and it needs nothing but glibc (libc, libm, libdl, libpthread). The first line makes the root filesystem, once; use `http://archive.debian.org/debian` instead once Debian 11 has been moved there. The second builds in it, from the folder with the source.
 
@@ -261,7 +280,7 @@ Each key is printed as its own block, and a run with several targets ends with a
 
 ```
 $ ./mtvanity dead key:Mesh id:c0+key:AB
-mtvanity V1.2 (source revision 6)
+mtvanity V1.3 (source revision 8)
 searching for 3 targets on 2 threads
   target 1   node ID !dead*                 about 65.5 thousand keys per hit
   target 2   public key Mesh*               about 16.8 million keys per hit
@@ -298,20 +317,67 @@ This needs a build with `-DMTV_CUDA`, which both release binaries are, and an NV
 ./mtvanity c0ffee42 --threads 8      # 8 CPU threads, and they keep searching beside the GPU
 ./mtvanity c0ffee42 --backend cuda   # the GPU alone
 ./mtvanity c0ffee42 --backend avx2   # the CPU only
+./mtvanity c0ffee42 --gpu 1          # the second GPU of the machine (they count from 0)
 ./mtvanity --benchmark               # a cuda line, or the reason there is none
 ./mtvanity --cuda-ptx                # print the GPU kernel (PTX text) for review
 ```
 
-- **No search waits for the GPU.** Under `auto` every CPU thread starts searching at once, as in a build without the option, while the GPU is brought up and checked beside them. A short search is over before the GPU is ready and never touches it.
+- **No search waits for the GPU.** Under `auto` every CPU thread starts searching at once, as in a build without the option.
+- **A short search never starts the GPU** (new in V1.3). The driver is started only for a search that should last a second or more on the CPU threads. A search no CPU ends that fast, such as a full 8-digit ID on a laptop, starts it at once. A search of middling length starts it after about 0.15 s, when the CPU threads' speed is known. A 4-digit ID never does, and then leaves as fast as a build without the option.
 - **The GPU takes over when it has finished its first launch.** The CPU threads then stop, unless the search is about to end anyway or you asked for them with `--threads N`. A line on stderr says when that happened.
 - **The CPU threads stop only for a GPU that is clearly faster.** Its first launch must reach 1.5 times the speed the CPU threads had. A small GPU beside a big CPU, such as an old GeForce next to an AVX-512 CPU, then searches beside the CPU threads instead of making the search slower. The line on stderr gives both speeds.
-- **The first line of a search says what runs:** `30 threads until the GPU is ready`, `8 threads and the GPU when it is ready`, `on the GPU (name)` or plain `32 threads`.
-- **On Linux a long search leaves two CPUs free while the driver starts,** hence 30 threads on a 32-thread CPU. At most one thread in eight waits: a CPU with 8 to 15 threads leaves one free, and a smaller one none. The GPU is ready sooner that way (see [CUDA.md](CUDA.md)). A search expected to need fewer than 2^30 keys starts every thread at once, and so does the Windows build, where free CPUs gained nothing. If the GPU does not take over, the threads that waited start as soon as that is known.
-- **CPU threads that search on time their kernels again** once the GPU's start-up is over: beside the GPU, after a GPU that failed, or when no GPU could be used. Their first timing runs beside the driver's start and can pick the slow kernel.
-- **Every pattern works the same** on the GPU: node ID, `key:`, `keyhex:`, combined targets, masks, `-i`, several targets, `--hits`.
+- **The first line of a search says what runs:** `30 threads until the GPU is ready`, `8 threads and the GPU when it is ready`, `6 threads, then 8 and the GPU when it is ready`, `32 threads (the GPU joins only a longer search)`, `on the GPU (name)` or plain `32 threads`.
+- **On Linux a long search leaves two CPUs free while the driver starts,** hence 30 threads on a 32-thread CPU. At most one thread in eight waits: a CPU with 8 to 15 threads leaves one free, and a smaller one none. The GPU is ready sooner that way (see [CUDA.md](CUDA.md)). This applies only where the driver starts at once and the search is expected to need 2^30 keys or more; other searches, and the Windows build, start every thread at once. If the GPU does not take over, the threads that waited start as soon as that is known.
+- **CPU threads that search on time their kernels again** once the GPU's start-up is over: beside the GPU, after a GPU that failed, or when no GPU could be used.
+- **Every pattern works the same** on the GPU: node ID, `key:`, `keyhex:`, combined targets, masks, `-i`, several targets, `--hits`. The GPU reports only keys that fit a target's whole pattern (new in V1.3), so a loose pattern costs no hits.
+- **A node ID with a public-key pattern** is filtered on the node ID if the key part is short, and on the key part if it is long enough that few keys pass it (about two base64 characters, see `CUDA_KEY_BITS` in [BUILD-OPTIONS.md](BUILD-OPTIONS.md)). On the key part the GPU skips the CRC-32 for nearly every key. The extra target that V1.2 needed as a workaround can go.
+- **One GPU per run.** `--gpu N` chooses it. On a machine with several, start the program once for each. `--gpu` with a number other than 0 has only been tried on the stand-in driver.
 - **Without a driver or a usable GPU, a line on stderr says why** and the search runs on the CPU, for example `no usable GPU: no NVIDIA driver library (libcuda.so.1) was found; searching on the CPU`. `--quiet` hides that line. `--backend cuda` without a usable GPU also says why and searches on the CPU instead of stopping.
 - **If the GPU fails during a search,** for example in a driver reset, a warning names the call and the CUDA error, and the CPU threads carry the search on. Under `--backend cuda` they start at that moment. Keys already printed stand. A key the GPU had found but not yet handed over is lost, never printed wrong.
 - **Laptops get hot.** A long search runs the GPU at full power. On the test laptop the GPU reached its power limit within seconds, and in one run the machine switched itself off from heat (2026-11-27). Give it good cooling, or a lower GPU power limit, and keep an eye on it.
+
+### Known issue in V1.2
+
+**The V1.2 binaries can miss keys on a GPU.** V1.3 fixes it.
+
+A GPU launch tries hundreds of millions of keys and can report 1,024 of them. V1.2's GPU reports every key that passes a quick filter and leaves the exact check to the host. For some targets that filter lets through far more than 1,024 keys a launch. The rest were dropped, real hits among them, and nothing said so. The speed shown looked normal.
+
+- **Affected:** a target with both a node ID and a short public-key pattern, when no other target of the run is filtered on its node ID. Worked out for an RTX PRO 4500 (not measured): `id:deadbeef+key:DE` keeps about 1.2% of its hits, `id:deadbeef+key:DED` about 78%, and with four characters or more nothing is lost.
+- **Also affected** (found while fixing it): patterns the filter can see little of, such as those written with `?l`, `?u` or `?d`, or with `-i`. A pattern of `?l` only lets every key through.
+- **Not affected:** a node ID alone, a public key of fixed characters alone, and every search on the CPU.
+- **Workaround in V1.2:** add one target whose key part fixes fewer than 6 bits and that is never found, such as `id:deadbeef+key:` followed by 30 `?l`. Every target is then filtered on its node ID. The run never ends by itself, and its time estimate means nothing.
+- **Measured on the stand-in driver** (2026-11-30): for 64 keys with `id:c0+key:A`, V1.2 tried 17.8 million keys in 28 s and V1.3 2.10 million in 4 s. For 100 keys with `key:?l?u?l?u?l`, V1.2 tried 42.0 million keys in 67 s and V1.3 4.20 million in 7 s. Same simulated GPU for both: 1,024 walks, windows of 1,025 keys, 1,024 records.
+
+### What changed in V1.3
+
+Source revision 8, with revision 7 inside it. No binaries have been built from it yet.
+
+Fixed:
+
+- **The GPU no longer loses keys.** Two changes:
+  - **The GPU checks the whole pattern.** A key that passes the filter is checked on the GPU against every character of the target's patterns, and only a key that fits is reported. The check is out of line; the loop that makes the keys has the instructions it had.
+  - **A node ID with a short key prefix is filtered on the node ID** while a GPU searches. V1.2 filtered it on the key prefix, which is what let the crowd through. A key part long enough that few keys pass it is still filtered on the key, with the CRC-32 skipped. The V1.2 workaround is no longer needed.
+- **A full record buffer is no longer silent.** With the new kernel it can only fill with real hits; if a search ends short of its keys, the summary says how many more the GPU had found. A build with `-DCUDA_EXACT=0` warns as soon as a loose filter overflows.
+- **The host compares every key the GPU reports with the pattern.** One that does not fit counts as a failed verification, and the search says so at its end. In V1.2 such a key was dropped without a word, since the GPU was expected to report them.
+- **The self-test covers this.** It runs the GPU's filter on 61,440 chosen keys, hits and near misses; it plants keys behind targets that let through many times as many keys as a launch can report; and it checks every key of such a launch against the pattern. V1.2's behaviour fails the planted keys.
+- **Very small GPUs.** With one multiprocessor the V1.2 self-test compared the wrong walks and failed. With a single block of walks the start-up check wrote 4 bytes past a buffer. Found by reading the code and confirmed on the stand-in driver; no such GPU has been tried.
+- **`-Wpedantic` builds** of the GPU backend. The driver's functions were bound with a cast that ISO C does not have.
+
+New:
+
+- **`--gpu N`** chooses the GPU on a machine with several.
+- **`ALLOW_INVALID_KEYGEN`**, a switch at the top of `mtvanity.c`. It is `N` by default; `Y` lets a build make keys for reserved node IDs. See [Keys for reserved node IDs](#keys-for-reserved-node-ids).
+- **[BUILD-OPTIONS.md](BUILD-OPTIONS.md)** lists what can be set when building. `MTV_CUDA_TIMING`, an environment variable in V1.2, is now one of them: the program reads nothing from the environment.
+
+Changed:
+
+- **Node IDs `!00000004` to `!00000009` are refused too**, as well as `!00000000` to `!00000003` and `!ffffffff` as before. The firmware's main branch reserves them and replaces a key that maps to one of them with a random new one at boot. The V1.2 binaries still allow 4 to 9.
+- **A short search no longer starts the GPU driver**, and so leaves at once. In V1.2 a search that ended while the driver was starting could take up to 1.6 s to exit.
+- **The status line shows the speed of the last ten seconds.** In V1.2 it was the average since the start, which stayed low for minutes after a GPU took over.
+- **With several targets the status line gives the wait for the next key**, then the wait for all. In V1.2 one very hard target among many made the line read thousands of years.
+- **The note about a search of more than a day** is given once the speed has been steady for three seconds and no GPU is still on its way. In V1.2 it used the first second's speed.
+- **A thread picks its kernel by its fastest window**, not by its average over 30 ms, so that a busy CPU no longer makes a thread keep a slow kernel.
+- **Under `--threads N` with a GPU the first line names how many threads start at once.**
 
 ### What changed in V1.2
 
@@ -371,12 +437,16 @@ The scalar and AVX2 kernels are the ones from V1, and as fast as they were. The 
 | AWS EC2 c8a, 32 cores (AMD EPYC, Zen 5), 32 threads, source revision 5 | **AVX-512** | **6,662.5 M** | **about 0.65 s** |
 | Same c8a instance, same run | AVX2 | 1,608.9 M | about 2.7 s |
 | Same c8a instance, same run | Scalar | 856.6 M | about 5.0 s |
+| AWS EC2 g7.2xlarge (Xeon 6975P-C, 8 vCPUs, one RTX PRO 4500 Blackwell Server Edition), V1.2 release binary, by the human | **GPU (CUDA)** | **9,090 M** | **about 0.47 s** |
+| Same g7 instance, same run, 8 threads | AVX-512 | 1,090 M | about 3.9 s |
+| Same g7 instance, same run, 8 threads | AVX2 | 314 M | about 13.7 s |
+| Same g7 instance, same run, 8 threads | Scalar | 166 M | about 25.9 s |
 
 Details of the laptop run are in [BENCHMARK-i9-14900HX.md](BENCHMARK-i9-14900HX.md). How the AVX-512 kernel works is explained in [AVX512.md](AVX512.md).
 
 **The AVX-512 kernel** was measured on 2026-11-25 with source revision 5, on the Emerald Rapids machine only. Its three rows are the middle one of three runs of `./mtvanity --benchmark` taken back to back: AVX-512 did 169 to 187 M keys per second, AVX2 44 to 53 M and the scalar kernel 23 to 31 M (it is a shared machine, and its speed wanders). On one thread it was 92 to 95 M against 25 to 27 M. That makes the AVX-512 kernel about 3.5 times as fast as the AVX2 one there.
 
-**On AMD Zen 5** it was measured on 2026-11-25 by the human, with source revision 5 built with gcc on Debian 13 on a 32-core AWS EC2 c8a instance: one run of `./mtvanity --benchmark`. AVX-512 did 6,662.5 M keys per second, AVX2 1,608.9 M and the scalar kernel 856.6 M, so the AVX-512 kernel is about 4.1 times as fast as the AVX2 one there, and every one of the 32 threads chose it by itself. That is about 208 M keys per second per core, and about 11 times the i9-14900HX laptop. That is the benchmark's figure; in a long search on the same instance (Debian 13) the human saw about 5,700 M keys per second, some 15% less, and why has not been looked into. Zen 4 has not been measured.
+**On AMD Zen 5** it was measured on 2026-11-25 by the human, with source revision 5 built with gcc on Debian 13 on a 32-core AWS EC2 c8a instance: one run of `./mtvanity --benchmark`. AVX-512 did 6,662.5 M keys per second, AVX2 1,608.9 M and the scalar kernel 856.6 M, so the AVX-512 kernel is about 4.1 times as fast as the AVX2 one there, and every one of the 32 threads chose it by itself. That is about 208 M keys per second per core, and about 11 times the i9-14900HX laptop. That is the benchmark's figure; in a long search on the same instance (Debian 13) the human saw about 5,700 M keys per second, some 15% less, and why has not been found. Up to V1.2 the status line showed the average since the start, start-up included; from V1.3 it shows the speed of the last ten seconds, which will tell whether the search itself is slower. Zen 4 has not been measured.
 
 The other rows were measured with V1. The scalar and AVX2 kernels have not changed since, and V1.1 runs at the same speed with them. Run back to back on the two cloud cores (on a day the machine was a little faster than when the table was made):
 
@@ -399,6 +469,8 @@ On the laptop under Windows, V1.1 ran at 515.6 M keys per second with `--threads
 - **The 175 W state is not safe on this laptop for long.** The run after the 120 s line ended with the laptop overheating and switching off. The figures at about 40 W are from the state it came back in.
 - **The CPU alone:** 557.8 million keys/s with AVX2 and 303.6 million scalar (native Windows, by the human, cool laptop); 512.9 million and 277.3 million under WSL in the build run.
 
+**On an RTX PRO 4500 Blackwell Server Edition** (AWS g7.2xlarge, by the human, with V1.2): 9.09 billion keys/s in `--benchmark` on 2026-11-28 (Ubuntu 24.04, driver 595.112.07, the release binary), and 9.43 billion on 2026-11-29 on another instance of the same type (Amazon Linux 2023, driver 580.95.05, built there with gcc). In a 64-target search with the V1.2 workaround it held 8.60 billion over about 22 minutes. The GPU was ready 0.43 and 0.47 s after the start with a warm driver cache. The V1.3 kernel has not been timed on any GPU.
+
 Time from starting the program to the first key (2026-11-27, WSL, the laptop in the 40 W state, in which everything was slower than usual):
 
 | Target | CPU-only build | GPU build, `auto` |
@@ -416,7 +488,7 @@ How it gets there:
 - AVX2 kernel running four walks per thread.
 - AVX-512 kernel running eight walks per thread, where the CPU has AVX-512 IFMA: its 52-bit multiplications get a field element into five limbs where AVX2 needs ten.
 - CRC-32 by five carry-less multiplications, no tables.
-- Each thread times every kernel its CPU can run, on its own core, and keeps the fastest.
+- Each thread times every kernel its CPU can run, on its own core, and keeps the one with the fastest window.
 - One comparison per key: each target is boiled down to the bits every match must share, and a key is looked at closely only if those bits fit. When only public keys are asked for, the CRC-32 is skipped.
 
 ## Verification status
@@ -504,15 +576,44 @@ By Claude Opus 5.5, after the fixes (2026-11-28, 2 cloud Xeon cores, Emerald Rap
   - 27 keys from these runs passed the separate checker.
 - No warnings under `-Wall -Wextra` with gcc 13 and clang 18, with and without `-DMTV_CUDA` and the fault option.
 
+Checked for V1.3 (source revision 8, 2026-11-30, on 2 cloud Xeon cores with AVX-512 and no GPU; gcc 13 and clang 18). **None of this ran on a real GPU.**
+
+- **A stand-in driver runs the GPU kernel on the CPU.** It is a library with the driver's interface that reads the PTX the program writes and interprets it, GPU thread by GPU thread. It knows exactly the instruction forms of the V1.2 kernel and refuses any other. Unlike a GPU it checks every memory access against the buffers that were allocated, and in a slower mode every register, carry flag and word of GPU memory for being written before it is read.
+  - **The V1.2 kernel passes its self-test on it,** 68 checks, the 10 that need a GPU among them, as it does on the RTX 4080 Laptop GPU. That is with windows of 1,025 keys. At full size its search for 10 targets overruns the 60 s the V1.2 self-test allows, because the stand-in is slow: that one check failed in four runs of four, and with the limit raised in a copy of V1.2 all 68 passed in two runs of two. In V1.3 the limit is a build option.
+  - **It found one blemish in V1.2:** the GPU test kernel stored seven registers nothing had written. The host never read those words. Fixed.
+- **The V1.3 kernel passes its self-test on it,** 73 checks at full size, 13 of them on the GPU. Four are new:
+  - the filter with both stages on 61,440 chosen keys, for 15 sets of targets: keys made to fit, keys that miss by one character, keys with the right public key and the wrong node ID. The kernel recorded exactly the keys the pattern matcher accepts.
+  - keys planted behind targets that let through many times as many keys of a launch as it can report: a node ID with a two-digit key prefix, a pattern of `?u` and `?l` only, and a target that comes second behind one the first stage cannot tell from it. The keys sit where a launch arrives last.
+  - a launch for a pattern of four letter classes, every reported key of which must fit the whole pattern.
+  - the choice of filter for targets with both patterns (this one needs no GPU).
+  - The same passes in the checking mode (with smaller windows, to keep it short): no register, carry flag or memory word is read before it is written, and no access leaves its buffer.
+- **V1.2's behaviour fails the planted keys.** A build with the V1.2 kernel (`-DCUDA_EXACT=0`) whose planted keys get V1.2's choice of filter fails that check, and only that one: the keys planted behind a node ID with a short key prefix were not found.
+- **The new kernel uses no instruction form that the V1.2 kernel does not use,** and the same register declarations. The main body of its search kernel, 6,870 lines, is V1.2's but for one memory offset that occurs three times; the new code is out of line. `--cuda-ptx` prints 20,957 lines, SHA-256 `4338ef90...0e8fc8`.
+- **The kernel was broken on purpose in 38 places,** one at a time: the 31 of V1.2 and 7 in the new stage (a rule that does not reject, a wrong shift, the last rule skipped, the group's other targets skipped, the node ID computed and not used, the wrong half of the allowed set, a symbol not masked). 14 of them were tried twice more, in fewer kernels each time, the last time in the search kernel alone, where the checks that compare values one by one cannot see them. That made 66 runs, and every one failed at least one check; the run without a fault passed all 73. (With windows of 1,025 keys, to keep 67 self-tests short.)
+- **With `-DCUDA_EXACT=0` the PTX is V1.2's, byte for byte** (SHA-256 `aa78401b...5e7d74`), and the self-test passes on the stand-in driver with the new host code: 71 checks at full size.
+- **V1.2 against V1.3 on the stand-in driver,** same target, same simulated GPU: for 64 keys with `id:c0+key:A`, V1.2 tried 17.8 million keys and V1.3 2.10 million; for 100 keys with `key:?l?u?l?u?l`, 42.0 million against 4.20 million (1,024 walks, windows of 1,025 keys).
+- **302 keys found on the stand-in GPU by V1.3** were re-derived outside the program by the separate Python code, node-ID, public-key, combined, placeholder and `-i` targets among them. All matched, and so did the 164 that V1.2 found in the comparison above.
+- **Small GPUs.** With one multiprocessor (512 walks) V1.2's self-test fails its comparison of 2,162 keys with the reference ladder, and revision 8 passes all 73 checks. With a single block (256 walks) the address sanitizer reports a write of 4 bytes past a buffer in V1.2's start-up check and a read past a buffer in its self-test; revision 8 runs both without a report. These builds have windows of 1,025 keys.
+- **The start of a search, on the stand-in driver** (27 checks of what a run prints): a 4-digit and a 6-digit node ID never started the driver; a search of middling length (20 keys for a 6-digit ID) started it once the CPU threads' speed was known; an 8-digit ID at once. A GPU counted as faster took over and the CPU threads stopped; one lost during the search handed back to them, under `auto` and under `--backend cuda`. `--gpu 1` used the second of two devices, and said why not when there was only one. With `-DCUDA_EXACT=0` a pattern of `?l` brought the warning that keys are being missed, and the CPU threads kept searching beside the GPU.
+- **The status line and the note,** in a run for two full node IDs and `key:Meshtastic` on the CPU: `1 of 3 found, 389 million keys, 193 million keys/s, next key in about 22.2 s, all in about 189 years`. The note about a search of more than a day came 3.3 s into another run, once the speed had settled; V1.2 gave it after 1.2 s.
+- **The CPU program:** 20 build variants pass their self-tests, with `ALLOW_INVALID_KEYGEN` at `N` and again at `Y`: gcc and clang at five optimisation levels, the portable code, plain intrinsics, the ARM-CRC model, a static build and the Windows code on stand-in headers. That is 58 checks where the x86 kernels are in, and 60 with `-DMTV_CUDA` and no driver. The 162-key list was re-derived by the separate Python code with each kernel in turn (auto, scalar, AVX2, AVX-512) and once for a build with `Y`: 810 keys, all matched.
+- **Checkers:** ASan with UBSan reports nothing in 16 runs: the self-tests (CPU alone, without a driver, and on the stand-in GPU with both kernels and with one multiprocessor), searches on the stand-in GPU for combined targets, for patterns of placeholders and for 63 targets at once, a hand-over to the GPU, a GPU lost after the hand-over and under `--backend cuda`, and a driver without a device. TSan reports nothing in 11 runs: the CPU self-test, searches on the CPU and on the stand-in GPU, a hand-over, a GPU lost after it and under `--backend cuda`, a driver without a device, CPU threads beside the GPU, a search that ends while the driver starts and two that never start it. As before, ASan runs with its use-after-return check off and TSan with address randomisation off.
+- **Strict warnings:** no warnings under `-Wall -Wextra -Wpedantic -Wconversion -Wshadow` with gcc 13 and clang 18, with and without `-DMTV_CUDA`, `-DCUDA_EXACT=0`, the fault option and other build options. In V1.2 the GPU backend did not pass `-Wpedantic`.
+- **The Windows code of the GPU backend** was compiled against stand-in Windows headers and run on Linux against the stand-in driver, where it passes the same 73 checks. MinGW-w64 was not available, so no `.exe` was built.
+
 Not yet checked:
 
-- **The CUDA backend has run on one GPU and one driver only.** The machine code the driver makes from the kernel has not been read (that needs NVIDIA's toolkit). The tuning of the finished kernel was cut short by an overheated laptop: blocks per multiprocessor, the checkpoint interval, the launch length and a filter kept in registers were tried in the throttled 40 W state, and none beat the noise. The rest was not tried. No key found on the GPU has been written to a radio. Details are in [CUDA.md](CUDA.md).
+- **The V1.3 GPU kernel has not run on a real GPU.** Not known: whether a real driver accepts it, how fast it is, and whether the added code changes how the driver lays out the hot loop. The full self-test, a benchmark against the V1.2 figures, and the deliberate faults all need repeating on a GPU. Until then `-DCUDA_EXACT=0` is the kernel that has.
+- **Where a key part is long enough to be filtered on** (`CUDA_KEY_BITS`, 10 bits) is an estimate from instruction counts on the stand-in driver ([CUDA.md](CUDA.md) has them). No timing stands behind it.
+- **No V1.3 binaries have been built.** The Linux build inside Debian 11 and the MinGW-w64 build were not repeated for revision 8.
+- **`--gpu N` with N above 0** and the delayed start of the driver have only run on the stand-in driver. The changed status line has been seen on the CPU and on the stand-in GPU only.
+- **The CUDA backend has run on two GPUs only, with the V1.2 kernel:** an RTX 4080 Laptop GPU and an RTX PRO 4500 Blackwell Server Edition. On the second only benchmarks and searches were reported; the output of its full self-test has not been seen. The machine code the driver makes from the kernel has not been read (that needs NVIDIA's toolkit). The tuning of the finished kernel was cut short by an overheated laptop: blocks per multiprocessor, the checkpoint interval, the launch length and a filter kept in registers were tried in the throttled 40 W state, and none beat the noise. The rest was not tried. No key found on the GPU has been written to a radio. Details are in [CUDA.md](CUDA.md).
 - **No real GPU has failed by itself in the middle of a search.** A stand-in driver library, and a real GPU made to count as lost after N launches (`--cuda-fail-at N` in a build with `-DMTV_CUDA_FAULTS`), were used instead.
 - **Leaving two CPUs free for the driver was measured under WSL2 only,** on one 32-thread CPU. Linux without Windows underneath, and smaller CPUs, were not measured.
-- **CPU threads can still pick the scalar kernel while the driver starts:** 1 to 5 of 30 did in most runs (2026-11-28). They stop when the GPU takes over, and they time their kernels again if they search on. The first timing itself was not made robust against a busy CPU.
-- **A short search under `auto` can take long to exit after its key:** 0.01 to 0.8 s, and 1.6 s once, where the CPU-only build takes 0.02 to 0.07 s (2026-11-28, 4-digit, 6-digit and `key:Mes` targets, six runs each). The search ends while the driver is still starting. What the exit waits for was not established (`strace` is not installed on the test machine); the driver call still in flight is the suspect. Not fixed. After a key found on the GPU the exit took 0.06 to 0.15 s, under `auto` and under `--backend cuda`.
+- **CPU threads picked the scalar kernel while the driver started:** 1 to 5 of 30 did in most runs with V1.2 (2026-11-28). They stop when the GPU takes over, and they time their kernels again if they search on. From V1.3 a thread judges a kernel by its fastest window, not by its average. Whether that ends the wrong picks has not been measured on the laptop.
+- **A search that ends while the driver is starting can take long to exit:** 0.01 to 0.8 s, and 1.6 s once, where the CPU-only build takes 0.02 to 0.07 s (V1.2, 2026-11-28, 4-digit, 6-digit and `key:Mes` targets, six runs each). What the exit waits for was not established; the driver call still in flight is the suspect. V1.3 no longer starts the driver for such short searches, so they are not affected; a longer search that ends by luck during the driver's start still is. Not timed on a real driver. After a key found on the GPU the exit took 0.06 to 0.15 s, under `auto` and under `--backend cuda`.
 - **The rule that keeps the CPU threads beside a slow GPU** has been tested with a stand-in driver only, because no small GPU was at hand.
-- **The prebuilt Linux binary has been run on Debian only.** A build made the same way from the same sources passed its self-test on Ubuntu 24.04 and was as fast there as a gcc 13 build, on 2 cloud cores. On the 32-thread laptop its speed has not been compared with that of a gcc 14 build. The GPU kernel is the same either way, because the program writes it at run time.
+- **The prebuilt Linux binary (V1.2) has been run on Debian and on Ubuntu 24.04** (the AWS Deep Learning Base AMI, glibc 2.39, with the GPU). A build made the same way from the same sources passed its self-test on Ubuntu 24.04 and was as fast there as a gcc 13 build, on 2 cloud cores. On the 32-thread laptop its speed has not been compared with that of a gcc 14 build. The GPU kernel is the same either way, because the program writes it at run time.
 - **The AVX-512 kernel has run on two CPUs only**, an Intel Xeon (Emerald Rapids) and an AMD EPYC (Zen 5), both in the cloud under Linux. On the Zen 5 only the benchmark was reported; the output of its full self-test has not been seen. AMD Zen 4 and Intel's desktop and laptop CPUs with AVX-512 have not been tried.
 - **The AVX-512 kernel has never run under Windows.** The test laptop has no AVX-512, so it only ever shows the other two kernels.
 - No key chosen by its public key has been written to a radio yet.
@@ -528,7 +629,8 @@ Not yet checked:
 - The search is not constant-time. Run it on a machine you trust. On a rented cloud machine, copy the key off and terminate the instance when you are done, so its disk goes with it.
 - A node ID is a 32-bit label, not proof of identity: anyone can generate a key with the same ID. The public key is what identifies a node, and only the whole of it: anyone can also generate a key that starts or ends like yours.
 - A vanity key is as strong as any other. The search fixes a few public characters and leaves the private key random.
-- IDs `!00000000` to `!00000003` and `!ffffffff` are reserved and refused.
+- IDs `!00000000` to `!00000009` and `!ffffffff` are reserved and refused, unless a build sets `ALLOW_INVALID_KEYGEN=Y` (see [Keys for reserved node IDs](#keys-for-reserved-node-ids)).
+- The program reads no setting from the environment. What a binary does is decided when it is built ([BUILD-OPTIONS.md](BUILD-OPTIONS.md)) and by its command line.
 
 ## TODO
 
